@@ -84,6 +84,14 @@ const IID_UNKNOWN: Guid = Guid {
     d3: 0,
     d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
 };
+// Handler interface IIDs (from WebView2.h). QI must answer these or the
+// loader treats our handlers as invalid objects.
+const IID_ENV_COMPLETED: Guid = Guid { d1: 0x4e8a3389, d2: 0xc9d8, d3: 0x4bd2, d4: [0xb6, 0xb5, 0x12, 0x4f, 0xee, 0x6c, 0xc1, 0x4d] };
+const IID_CTRL_COMPLETED: Guid = Guid { d1: 0x6c4819f3, d2: 0xc9b7, d3: 0x4260, d4: [0x81, 0x27, 0xc9, 0xf5, 0xbd, 0xe7, 0xf6, 0x8c] };
+const IID_WEBMSG_RECEIVED: Guid = Guid { d1: 0x57213f19, d2: 0x00e6, d3: 0x49fa, d4: [0x8e, 0x07, 0x89, 0x8e, 0xa0, 0x1e, 0xcb, 0xd2] };
+const IID_NAV_COMPLETED: Guid = Guid { d1: 0xd33a35bf, d2: 0x1c49, d3: 0x4f98, d4: [0x93, 0xab, 0x00, 0x6e, 0x05, 0x33, 0xfe, 0x1c] };
+const IID_NAV_STARTING: Guid = Guid { d1: 0x9adbe429, d2: 0xf36d, d3: 0x432b, d4: [0x9d, 0xdc, 0xf8, 0x88, 0x1f, 0xbd, 0x76, 0xe3] };
+const IID_PROCESS_FAILED: Guid = Guid { d1: 0x79e0aea4, d2: 0x990b, d3: 0x42d9, d4: [0xaa, 0x1d, 0x0f, 0xcc, 0x2e, 0x5b, 0xc7, 0xf1] };
 
 #[link(name = "advapi32")]
 extern "system" {
@@ -185,6 +193,13 @@ unsafe fn vtbl_call(this: *mut c_void, idx: usize) -> *const c_void {
     *((vtbl as *const *const c_void).add(idx))
 }
 
+// IUnknown::AddRef (vtable idx 1) on a raw COM pointer.
+unsafe fn add_ref_obj(obj: *mut c_void) -> u32 {
+    type F = unsafe extern "system" fn(*mut c_void) -> u32;
+    let f: F = std::mem::transmute(vtbl_call(obj, 1));
+    f(obj)
+}
+
 macro_rules! com_fn {
     ($ty:ty, $this:expr, $idx:expr) => {{
         let f: $ty = std::mem::transmute(vtbl_call($this, $idx));
@@ -194,29 +209,59 @@ macro_rules! com_fn {
 
 type FnNoArgs3 = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT;
 
-fn qi_impl(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+// All handler objects share the layout { vtbl, refs }: vtbl is one pointer,
+// so the AtomicU32 refcount always sits at offset 8.
+fn refs_of(this: *mut c_void) -> &'static std::sync::atomic::AtomicU32 {
+    unsafe { &*((this as *const u8).add(8) as *const std::sync::atomic::AtomicU32) }
+}
+unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+    refs_of(this).fetch_add(1, Ordering::SeqCst) + 1
+}
+unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    // Handlers are leaked for the process lifetime, so never free here —
+    // but report a truthful count (a constant 0 tells the loader the
+    // object died while it may still hold and call it).
+    refs_of(this).fetch_sub(1, Ordering::SeqCst).saturating_sub(1)
+}
+fn qi_for(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void, own_iid: &Guid) -> HRESULT {
     unsafe {
-        if *riid == IID_UNKNOWN {
+        if *riid == IID_UNKNOWN || *riid == *own_iid {
             *ppv = this;
-            0 // AddRef intentionally not tracked (handlers are leaked intentionally)
+            add_ref(this);
+            0
         } else {
             *ppv = std::ptr::null_mut();
             E_NOINTERFACE
         }
     }
 }
-unsafe extern "system" fn qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_impl(this, riid, ppv)
+unsafe extern "system" fn qi_env(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    qi_for(this, riid, ppv, &IID_ENV_COMPLETED)
 }
-unsafe extern "system" fn add_ref(_this: *mut c_void) -> u32 {
-    1
+unsafe extern "system" fn qi_ctrl(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    qi_for(this, riid, ppv, &IID_CTRL_COMPLETED)
 }
-unsafe extern "system" fn release(_this: *mut c_void) -> u32 {
-    0
+unsafe extern "system" fn qi_msg(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    qi_for(this, riid, ppv, &IID_WEBMSG_RECEIVED)
+}
+unsafe extern "system" fn qi_nav(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    qi_for(this, riid, ppv, &IID_NAV_COMPLETED)
+}
+unsafe extern "system" fn qi_navstart(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    qi_for(this, riid, ppv, &IID_NAV_STARTING)
+}
+unsafe extern "system" fn qi_procfail(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    qi_for(this, riid, ppv, &IID_PROCESS_FAILED)
 }
 unsafe extern "system" fn invoke_env(_this: *mut c_void, hr: HRESULT, env: *mut c_void) -> HRESULT {
     dbglog(&format!("invoke_env hr={hr:#x} env_null={}", env.is_null()));
     if hr == 0 && !env.is_null() {
+        // COM lifetime contract: the environment handed to this handler is
+        // borrowed for the callback only. Without our own AddRef the loader
+        // releases it right after return, tearing the browser down cleanly
+        // (~1s, no ProcessFailed, white window).
+        let refs = add_ref_obj(env);
+        dbglog(&format!("env AddRef refs={refs}"));
         *ENV_PTR.lock().unwrap() = env as usize;
         let hwnd = *HWND_MAIN.lock().unwrap();
         let handler = leak_handler_ctrl();
@@ -232,12 +277,24 @@ unsafe extern "system" fn invoke_env(_this: *mut c_void, hr: HRESULT, env: *mut 
 unsafe extern "system" fn invoke_ctrl(_this: *mut c_void, hr: HRESULT, ctrl: *mut c_void) -> HRESULT {
     dbglog(&format!("invoke_ctrl hr={hr:#x} ctrl_null={}", ctrl.is_null()));
     if hr == 0 && !ctrl.is_null() {
+        // Same COM lifetime contract as the environment: AddRef or the
+        // loader drops the controller after this callback and the browser
+        // shuts down gracefully behind our white window.
+        let refs = add_ref_obj(ctrl);
+        dbglog(&format!("ctrl AddRef refs={refs}"));
         *CTRL_PTR.lock().unwrap() = ctrl as usize;
+        // put_IsVisible (idx 4) = TRUE explicitly
+        type FPutVis = unsafe extern "system" fn(*mut c_void, i32) -> HRESULT;
+        let put_vis: FPutVis = std::mem::transmute(vtbl_call(ctrl, 4));
+        let vhr = put_vis(ctrl, 1);
+        dbglog(&format!("put_IsVisible hr={vhr:#x}"));
         // get_CoreWebView2 (idx 25)
         type FGet = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
         let get_f: FGet = std::mem::transmute(vtbl_call(ctrl, 25));
         let mut webview: *mut c_void = std::ptr::null_mut();
-        if get_f(ctrl, &mut webview) == 0 && !webview.is_null() {
+        let ghr = get_f(ctrl, &mut webview);
+        dbglog(&format!("get_CoreWebView2 hr={ghr:#x} wv_null={}", webview.is_null()));
+        if ghr == 0 && !webview.is_null() {
             *WV_PTR.lock().unwrap() = webview as usize;
             setup_webview(ctrl, webview);
         }
@@ -254,10 +311,81 @@ unsafe extern "system" fn invoke_msg(_this: *mut c_void, _sender: *mut c_void, a
         let mut pwstr: *mut u16 = std::ptr::null_mut();
         if f(args, &mut pwstr) == 0 && !pwstr.is_null() {
             let s = pwstr_to_string(pwstr);
+            dbglog(&format!("js_msg received len={} head={:.40}", s.len(), s));
             CoTaskMemFree(pwstr as *mut c_void);
             handle_js_command(&s);
         }
     }
+    S_OK
+}
+
+// NavigationCompleted: Invoke(this, sender(webview), args)
+unsafe extern "system" fn invoke_nav(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
+    if args.is_null() {
+        dbglog("nav_completed args NULL");
+        return S_OK;
+    }
+    // get_IsSuccess (idx 3), get_WebErrorStatus (idx 4)
+    type FGet = unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT;
+    let gf: FGet = std::mem::transmute(vtbl_call(args, 3));
+    let mut ok: i32 = 0;
+    gf(args, &mut ok);
+    let ef: FGet = std::mem::transmute(vtbl_call(args, 4));
+    let mut err: i32 = 0;
+    ef(args, &mut err);
+    dbglog(&format!("nav_completed isSuccess={ok} webErrorStatus={err}"));
+    S_OK
+}
+
+// NavigationStarting: Invoke(this, sender, args); args get_Uri (idx 3)
+unsafe extern "system" fn invoke_navstart(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
+    if args.is_null() {
+        dbglog("nav_starting args NULL");
+        return S_OK;
+    }
+    type FGetUri = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HRESULT;
+    let gf: FGetUri = std::mem::transmute(vtbl_call(args, 3));
+    let mut uri: *mut u16 = std::ptr::null_mut();
+    let hr = gf(args, &mut uri);
+    if hr == 0 && !uri.is_null() {
+        let s = pwstr_to_string(uri);
+        dbglog(&format!("nav_starting hr={hr:#x} uri={:.80}", &s[..s.len().min(80)]));
+        CoTaskMemFree(uri as *mut c_void);
+    } else {
+        dbglog(&format!("nav_starting hr={hr:#x} uri_null={}", uri.is_null()));
+    }
+    S_OK
+}
+
+// ProcessFailed: Invoke(this, sender, args); get_ProcessFailedKind (3),
+// get_Reason (4), get_ExitCode (5), get_ProcessDescription (6)
+unsafe extern "system" fn invoke_procfail(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
+    if args.is_null() {
+        dbglog("process_failed args NULL");
+        return S_OK;
+    }
+    type FGetI32 = unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT;
+    let mut kind: i32 = -1;
+    let mut reason: i32 = -1;
+    let mut exit_code: i32 = 0;
+    let kf: FGetI32 = std::mem::transmute(vtbl_call(args, 3));
+    kf(args, &mut kind);
+    let rf: FGetI32 = std::mem::transmute(vtbl_call(args, 4));
+    rf(args, &mut reason);
+    let xf: FGetI32 = std::mem::transmute(vtbl_call(args, 5));
+    xf(args, &mut exit_code);
+    type FGetUri = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HRESULT;
+    let df: FGetUri = std::mem::transmute(vtbl_call(args, 6));
+    let mut desc: *mut u16 = std::ptr::null_mut();
+    df(args, &mut desc);
+    let dstr = if desc.is_null() {
+        String::from("(null)")
+    } else {
+        let s = pwstr_to_string(desc);
+        CoTaskMemFree(desc as *mut c_void);
+        s
+    };
+    dbglog(&format!("PROCESS_FAILED kind={kind} reason={reason} exitCode={exit_code:#x} desc={:.120}", &dstr[..dstr.len().min(120)]));
     S_OK
 }
 
@@ -285,19 +413,25 @@ struct MsgVtbl {
 #[repr(C)]
 struct EnvHandler {
     vtbl: *const EnvVtbl,
+    refs: std::sync::atomic::AtomicU32,
 }
 #[repr(C)]
 struct CtrlHandler {
     vtbl: *const CtrlVtbl,
+    refs: std::sync::atomic::AtomicU32,
 }
 #[repr(C)]
 struct MsgHandler {
     vtbl: *const MsgVtbl,
+    refs: std::sync::atomic::AtomicU32,
 }
 
-static ENV_VTBL: EnvVtbl = EnvVtbl { qi, addref: add_ref, release, invoke: invoke_env };
-static CTRL_VTBL: CtrlVtbl = CtrlVtbl { qi, addref: add_ref, release, invoke: invoke_ctrl };
-static MSG_VTBL: MsgVtbl = MsgVtbl { qi, addref: add_ref, release, invoke: invoke_msg };
+static ENV_VTBL: EnvVtbl = EnvVtbl { qi: qi_env, addref: add_ref, release, invoke: invoke_env };
+static CTRL_VTBL: CtrlVtbl = CtrlVtbl { qi: qi_ctrl, addref: add_ref, release, invoke: invoke_ctrl };
+static MSG_VTBL: MsgVtbl = MsgVtbl { qi: qi_msg, addref: add_ref, release, invoke: invoke_msg };
+static NAV_VTBL: MsgVtbl = MsgVtbl { qi: qi_nav, addref: add_ref, release, invoke: invoke_nav };
+static NAVSTART_VTBL: MsgVtbl = MsgVtbl { qi: qi_navstart, addref: add_ref, release, invoke: invoke_navstart };
+static PROCFAIL_VTBL: MsgVtbl = MsgVtbl { qi: qi_procfail, addref: add_ref, release, invoke: invoke_procfail };
 
 static ENV_PTR: Mutex<usize> = Mutex::new(0);
 static CTRL_PTR: Mutex<usize> = Mutex::new(0);
@@ -305,13 +439,22 @@ static WV_PTR: Mutex<usize> = Mutex::new(0);
 static HWND_MAIN: Mutex<usize> = Mutex::new(0);
 
 fn leak_handler_env() -> *mut c_void {
-    Box::leak(Box::new(EnvHandler { vtbl: &ENV_VTBL })) as *mut EnvHandler as *mut c_void
+    Box::leak(Box::new(EnvHandler { vtbl: &ENV_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut EnvHandler as *mut c_void
 }
 fn leak_handler_ctrl() -> *mut c_void {
-    Box::leak(Box::new(CtrlHandler { vtbl: &CTRL_VTBL })) as *mut CtrlHandler as *mut c_void
+    Box::leak(Box::new(CtrlHandler { vtbl: &CTRL_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut CtrlHandler as *mut c_void
 }
 fn leak_handler_msg() -> *mut c_void {
-    Box::leak(Box::new(MsgHandler { vtbl: &MSG_VTBL })) as *mut MsgHandler as *mut c_void
+    Box::leak(Box::new(MsgHandler { vtbl: &MSG_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut MsgHandler as *mut c_void
+}
+fn leak_handler_nav() -> *mut c_void {
+    Box::leak(Box::new(MsgHandler { vtbl: &NAV_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut MsgHandler as *mut c_void
+}
+fn leak_handler_navstart() -> *mut c_void {
+    Box::leak(Box::new(MsgHandler { vtbl: &NAVSTART_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut MsgHandler as *mut c_void
+}
+fn leak_handler_procfail() -> *mut c_void {
+    Box::leak(Box::new(MsgHandler { vtbl: &PROCFAIL_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut MsgHandler as *mut c_void
 }
 
 fn pwstr_to_string(p: *const u16) -> String {
@@ -339,7 +482,8 @@ fn set_bounds(ctrl: *mut c_void) {
         // ICoreWebView2Controller::put_Bounds (idx 6)
         type F = unsafe extern "system" fn(*mut c_void, RECT) -> HRESULT;
         let f: F = std::mem::transmute(vtbl_call(ctrl, 6));
-        f(ctrl, r);
+        let hr = f(ctrl, r);
+        dbglog(&format!("set_bounds rect={}x{}@{},{} hr={hr:#x}", r.right - r.left, r.bottom - r.top, r.left, r.top));
     }
 }
 
@@ -350,25 +494,46 @@ fn setup_webview(ctrl: *mut c_void, webview: *mut c_void) {
         type FGet = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
         let get_f: FGet = std::mem::transmute(vtbl_call(webview, 3));
         let mut settings: *mut c_void = std::ptr::null_mut();
-        if get_f(webview, &mut settings) == 0 && !settings.is_null() {
+        let shr = get_f(webview, &mut settings);
+        dbglog(&format!("get_Settings hr={shr:#x} settings_null={}", settings.is_null()));
+        if shr == 0 && !settings.is_null() {
             // put_IsWebMessageEnabled (idx 6) = TRUE
             type FPut = unsafe extern "system" fn(*mut c_void, i32) -> HRESULT;
             let put_enable: FPut = std::mem::transmute(vtbl_call(settings, 6));
-            put_enable(settings, 1);
+            let ehr = put_enable(settings, 1);
+            dbglog(&format!("put_IsWebMessageEnabled hr={ehr:#x}"));
             // put_IsZoomControlEnabled (idx 18) = FALSE
             let put_zoom: FPut = std::mem::transmute(vtbl_call(settings, 18));
-            put_zoom(settings, 0);
+            let zhr = put_zoom(settings, 0);
+            dbglog(&format!("put_IsZoomControlEnabled hr={zhr:#x}"));
         }
         // add_WebMessageReceived (idx 34)
         type FAdd = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HRESULT;
         let add_f: FAdd = std::mem::transmute(vtbl_call(webview, 34));
         let mut token: i64 = 0;
-        add_f(webview, leak_handler_msg(), &mut token);
+        let ahr = add_f(webview, leak_handler_msg(), &mut token);
+        dbglog(&format!("add_WebMessageReceived hr={ahr:#x}"));
+        // add_NavigationCompleted (idx 15)
+        let add_nav_f: FAdd = std::mem::transmute(vtbl_call(webview, 15));
+        let mut ntoken: i64 = 0;
+        let navhr = add_nav_f(webview, leak_handler_nav(), &mut ntoken);
+        dbglog(&format!("add_NavigationCompleted hr={navhr:#x}"));
+        // add_NavigationStarting (idx 7)
+        let add_ns_f: FAdd = std::mem::transmute(vtbl_call(webview, 7));
+        let mut nstoken: i64 = 0;
+        let nshr = add_ns_f(webview, leak_handler_navstart(), &mut nstoken);
+        dbglog(&format!("add_NavigationStarting hr={nshr:#x}"));
+        // add_ProcessFailed (idx 25)
+        let add_pf_f: FAdd = std::mem::transmute(vtbl_call(webview, 25));
+        let mut pftoken: i64 = 0;
+        let pfhr = add_pf_f(webview, leak_handler_procfail(), &mut pftoken);
+        dbglog(&format!("add_ProcessFailed hr={pfhr:#x}"));
         // NavigateToString (idx 6)
         type FNav = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
         let nav_f: FNav = std::mem::transmute(vtbl_call(webview, 6));
         let html = wide(HTML);
-        nav_f(webview, html.as_ptr());
+        let nhr = nav_f(webview, html.as_ptr());
+        dbglog(&format!("NavigateToString hr={nhr:#x} html_chars={}", HTML.len()));
     }
 }
 
@@ -853,7 +1018,14 @@ fn main() {
         dbglog(&format!("PANIC: {info}"));
     }));
     dbglog(&format!("main start admin={}", is_admin()));
-    if !is_admin() && relaunch_elevated() {
+    // NOTE: --disable-gpu via WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS was tested
+    // 2026-12-11 and did NOT fix the white screen (browser child exits ~1s
+    // after spawn either way). Left unset.
+    // DMC_NETAPP_NO_ELEVATE=1 skips self-elevation (diagnostic: WebView2
+    // browser child dies ~1s after spawn when elevated; testing unelevated).
+    // Status still works unelevated; fix actions need admin and will fail.
+    let no_elevate = std::env::var_os("DMC_NETAPP_NO_ELEVATE").is_some();
+    if !no_elevate && !is_admin() && relaunch_elevated() {
         return;
     }
     unsafe {
@@ -931,7 +1103,18 @@ fn main() {
         }
         let create_env: FnCreateEnv = std::mem::transmute(proc);
         let handler = leak_handler_env();
-        let fhr = create_env(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), handler);
+        // Explicit standard user-data folder (like other WebView2 apps):
+        // %LOCALAPPDATA%\dmc-netapp — default (<exe>.WebView2 beside exe in
+        // the repo dir) correlated with the browser child exiting ~1s after
+        // spawn (white screen). A/B test 2026-12-11.
+        let udf_dir = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("dmc-netapp");
+        let _ = std::fs::create_dir_all(&udf_dir);
+        let udf_w = wide(&udf_dir.to_string_lossy());
+        dbglog(&format!("userDataFolder={}", udf_dir.display()));
+        let fhr = create_env(std::ptr::null(), udf_w.as_ptr(), std::ptr::null_mut(), handler);
         dbglog(&format!("CreateEnvironment returned hr={fhr:#x}"));
 
         let mut msg = MSG {
