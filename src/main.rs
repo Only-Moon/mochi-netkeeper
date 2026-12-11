@@ -12,7 +12,7 @@
 
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader};
-use std::net::UdpSocket;
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -171,12 +171,53 @@ extern "system" {
     fn CoTaskMemFree(ptr: *mut c_void);
 }
 
+#[link(name = "user32")]
+extern "system" {
+    fn ReleaseCapture() -> i32;
+    fn SendMessageW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn PostMessageW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
+}
+
+// mingw-w64 here ships no dwmapi import library, so resolve the call at
+// runtime. Absent on pre-Win11, where rounded corners are simply skipped.
+unsafe fn set_round_corners(hwnd: HWND) {
+    let lib = LoadLibraryW(wide("dwmapi.dll").as_ptr());
+    if lib.is_null() {
+        return;
+    }
+    let sym = GetProcAddress(lib, b"DwmSetWindowAttribute\0".as_ptr());
+    if sym.is_null() {
+        return;
+    }
+    type F = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+    let f: F = std::mem::transmute(sym);
+    let round = DWMWCP_ROUND;
+    f(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &round as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+// Debug trace is opt-in (DMC_NETAPP_DEBUG=1) plus always on for the
+// --fixports CLI run, so normal use never grows a log file in %TEMP%.
 fn dbglog(msg: &str) {
     use std::io::Write;
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let on = *ENABLED.get_or_init(|| {
+        std::env::var_os("DMC_NETAPP_DEBUG").is_some()
+            || std::env::args().any(|a| a == "--fixports")
+    });
+    if !on {
+        return;
+    }
     let path = std::env::temp_dir().join("dmc-netapp-debug.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let secs = std::time::SystemTime::now()
@@ -199,15 +240,6 @@ unsafe fn add_ref_obj(obj: *mut c_void) -> u32 {
     let f: F = std::mem::transmute(vtbl_call(obj, 1));
     f(obj)
 }
-
-macro_rules! com_fn {
-    ($ty:ty, $this:expr, $idx:expr) => {{
-        let f: $ty = std::mem::transmute(vtbl_call($this, $idx));
-        f
-    }};
-}
-
-type FnNoArgs3 = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT;
 
 // All handler objects share the layout { vtbl, refs }: vtbl is one pointer,
 // so the AtomicU32 refcount always sits at offset 8.
@@ -579,13 +611,39 @@ fn run_output(program: &str, args: &[&str]) -> String {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => decode_console_bytes(&o.stdout),
         Err(_) => String::new(),
     }
 }
 
+// Some Windows tools (notably wsl.exe) emit UTF-16LE, while ipconfig and
+// netsh emit the OEM/UTF-8-ish codepage. Detect UTF-16LE by its zero high
+// bytes and decode accordingly, so callers always get a normal UTF-8 string.
+fn decode_console_bytes(bytes: &[u8]) -> String {
+    let pairs = bytes.len() / 2;
+    if pairs > 0 {
+        let ascii_units = bytes
+            .chunks_exact(2)
+            .filter(|c| c[1] == 0 && c[0] != 0)
+            .count();
+        if ascii_units * 10 >= pairs * 6 {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return String::from_utf16_lossy(&units);
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+// ipconfig prints "<lan-ip>(Preferred)"; keep just the address.
+fn clean_ip_token(raw: &str) -> String {
+    raw.split('(').next().unwrap_or(raw).trim().to_string()
+}
+
 // Native status (no pwsh): UDP-connect trick for the primary LAN IPv4,
-// GetAdaptersAddresses for that adapter's DNS servers, registry for
+// ipconfig.exe parsing for that adapter's DNS servers, registry for
 // NRPT, system resolver (getaddrinfo via std) for dmc, wsl.exe and
 // netsh.exe child processes for WSL IP / portproxy presence.
 fn load_status() -> Status {
@@ -611,8 +669,8 @@ fn load_status() -> Status {
             _ => None,
         }))
         .unwrap_or_default();
-    let wsl_out = run_output("wsl.exe", &["-d", "Ubuntu", "hostname", "-I"]);
-    st.wsl = wsl_out.split_whitespace().next().unwrap_or("").to_string();
+    st.wsl = wsl_ip();
+    dbglog(&format!("load_status wsl='{}'", st.wsl));
     if !st.lan.is_empty() {
         let pp = run_output("netsh", &["interface", "portproxy", "show", "v4tov4"]);
         st.portproxy_ok = pp.lines().any(|l| l.contains(&st.lan) && l.contains("443"));
@@ -624,7 +682,8 @@ fn adapter_dns_for(want_ip: &str) -> String {
     // Native ipconfig.exe parsing (no pwsh): find the adapter block that
     // carries want_ip and read its DNS Servers lines from it.
     dbglog("adapter_dns_for ipconfig start");
-    let out = run_output("ipconfig", &[]);
+    // ipconfig without /all omits the DNS Servers lines entirely.
+    let out = run_output("ipconfig", &["/all"]);
     let mut blocks: Vec<String> = Vec::new();
     let mut cur = String::new();
     for line in out.lines() {
@@ -648,21 +707,26 @@ fn adapter_dns_for(want_ip: &str) -> String {
             let t = line.trim();
             if let Some(v) = t.strip_prefix("IPv4 Address") {
                 if let Some(ip) = v.split(':').nth(1) {
-                    ips.push(ip.trim().to_string());
+                    ips.push(clean_ip_token(ip));
+                }
+                in_dns = false;
+            } else if let Some(v) = t.strip_prefix("Autoconfiguration IPv4 Address") {
+                if let Some(ip) = v.split(':').nth(1) {
+                    ips.push(clean_ip_token(ip));
                 }
                 in_dns = false;
             } else if t.starts_with("DNS Servers") {
                 in_dns = true;
                 if let Some(first) = t.split(':').nth(1) {
-                    let f = first.trim();
-                    if !f.is_empty() {
-                        dnss.push(f.to_string());
+                    let f = clean_ip_token(first);
+                    if f.parse::<IpAddr>().is_ok() {
+                        dnss.push(f);
                     }
                 }
             } else if in_dns {
                 let tok: Vec<&str> = t.split_whitespace().collect();
-                if tok.len() == 1 && tok[0].parse::<std::net::Ipv4Addr>().is_ok() {
-                    dnss.push(tok[0].to_string());
+                if tok.len() == 1 && tok[0].parse::<IpAddr>().is_ok() {
+                    dnss.push(clean_ip_token(tok[0]));
                 } else {
                     in_dns = false;
                 }
@@ -678,6 +742,38 @@ fn adapter_dns_for(want_ip: &str) -> String {
     }
     dbglog("adapter_dns_for done (fallback)");
     fallback
+}
+
+// WSL guest IPv4: `hostname -I` is quickest, but print an exploit-safe
+// fallback through `ip` when the distro does not answer it. wsl.exe emits
+// UTF-16 for its own output, so decode_console_bytes handles both forms.
+fn wsl_ip() -> String {
+    let attempts: [&[&str]; 2] = [
+        &["-d", "Ubuntu", "hostname", "-I"],
+        &["-d", "Ubuntu", "--", "ip", "-4", "-o", "addr", "show", "eth0"],
+    ];
+    for args in attempts {
+        let out = run_output("wsl.exe", args);
+        let mut tokens = out.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "inet" || tok.ends_with("inet") {
+                if let Some(next) = tokens.next() {
+                    let cand = clean_ip_token(next);
+                    let ip = cand.split('/').next().unwrap_or("").to_string();
+                    if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                        return ip;
+                    }
+                }
+                continue;
+            }
+            let cand = clean_ip_token(tok);
+            let ip = cand.split('/').next().unwrap_or("");
+            if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                return ip.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 fn reg_string(key: *mut c_void, name: &str) -> Option<String> {
@@ -709,52 +805,73 @@ fn reg_string(key: *mut c_void, name: &str) -> Option<String> {
     }
 }
 
+// NRPT rules are written by the repair script through the DnsClient policy
+// API, which lands under Dnscache\Parameters\DnsPolicyConfig (the
+// Policies\...\DnsPolicyConfig path only exists if a GPO wrote it). Read
+// both, and use the value names the OS actually stores.
 fn nrpt_dot_servers() -> String {
     unsafe {
         let root = 0x8000_0002usize as *mut c_void; // HKEY_LOCAL_MACHINE
-        let path = wide(r"SOFTWARE\Policies\Microsoft\Windows NT\DnsClient\DnsPolicyConfig");
-        let mut key: *mut c_void = std::ptr::null_mut();
-        if RegOpenKeyExW(root, path.as_ptr(), 0, 0x20019, &mut key) != 0 {
-            return String::new();
-        }
-        let mut out = String::new();
-        let mut idx = 0u32;
-        loop {
-            let mut name_buf = vec![0u16; 512];
-            let mut name_len: u32 = name_buf.len() as u32;
-            let rc = RegEnumKeyExW(
-                key,
-                idx,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            if rc != 0 {
-                break;
-            }
-            idx += 1;
-            let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-            let mut sub: *mut c_void = std::ptr::null_mut();
-            let sub_w = wide(&sub_name);
-            if RegOpenKeyExW(key, sub_w.as_ptr(), 0, 0x20019, &mut sub) != 0 {
+        let paths = [
+            r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig",
+            r"SOFTWARE\Policies\Microsoft\Windows NT\DnsClient\DnsPolicyConfig",
+        ];
+        for rel in paths {
+            let path = wide(rel);
+            let mut key: *mut c_void = std::ptr::null_mut();
+            if RegOpenKeyExW(root, path.as_ptr(), 0, 0x20019, &mut key) != 0 {
                 continue;
             }
-            let ns_name = reg_string(sub, "Name");
-            let ns_servers = reg_string(sub, "NameServers");
-            RegCloseKey(sub);
-            let is_root = matches!(ns_name.as_deref(), Some(".") | Some(""));
-            if is_root {
-                if let Some(srv) = ns_servers {
-                    out = srv.split(|c| c == ';' || c == ',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(",");
+            let mut out = String::new();
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = vec![0u16; 512];
+                let mut name_len: u32 = name_buf.len() as u32;
+                let rc = RegEnumKeyExW(
+                    key,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                if rc != 0 {
+                    break;
                 }
-                break;
+                idx += 1;
+                let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let mut sub: *mut c_void = std::ptr::null_mut();
+                let sub_w = wide(&sub_name);
+                if RegOpenKeyExW(key, sub_w.as_ptr(), 0, 0x20019, &mut sub) != 0 {
+                    continue;
+                }
+                let ns_name = reg_string(sub, "Name");
+                let servers = reg_string(sub, "GenericDNSServers")
+                    .or_else(|| reg_string(sub, "NameServers"));
+                RegCloseKey(sub);
+                let is_root = matches!(ns_name.as_deref(), Some(".") | Some(""));
+                if is_root {
+                    if let Some(srv) = servers {
+                        out = srv
+                            .split(|c| c == ';' || c == ',' || c == ' ')
+                            .map(|x| x.trim().to_string())
+                            .filter(|x| !x.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                    }
+                    if !out.is_empty() {
+                        break;
+                    }
+                }
+            }
+            RegCloseKey(key);
+            if !out.is_empty() {
+                return out;
             }
         }
-        RegCloseKey(key);
-        out
+        String::new()
     }
 }
 
@@ -866,15 +983,251 @@ fn kill_child() {
     }
 }
 
+// ---- native portproxy repair (no PowerShell) -------------------------------
+// Mirrors Repair-DmcPortProxy.ps1 -Mode PortProxy: the six managed forwards
+// live on the primary LAN IPv4 and point at the WSL guest; stale legacy ports
+// and old-listen-address rules are pruned, missing/wrong rules recreated, then
+// config + listener reachability are verified.
+
+const MANAGED_PORTS: [(u16, u16); 6] = [
+    (80, 80),
+    (443, 443),
+    (853, 853),
+    (2222, 22),
+    (33242, 33242),
+    (8080, 8080),
+];
+const PRUNE_PORTS: [u16; 7] = [3000, 6881, 8443, 9443, 7547, 7557, 7567];
+
+#[derive(Clone)]
+struct PpRule {
+    listen: String,
+    lport: u16,
+    connect: String,
+    cport: u16,
+}
+
+fn pp_rows(family: &str) -> Vec<PpRule> {
+    let out = run_output("netsh", &["interface", "portproxy", "show", family]);
+    let mut rules = Vec::new();
+    for line in out.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        if t.len() != 4 {
+            continue;
+        }
+        let (lport, cport) = match (t[1].parse::<u16>(), t[3].parse::<u16>()) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => continue,
+        };
+        if t[0].parse::<IpAddr>().is_err() {
+            continue;
+        }
+        rules.push(PpRule {
+            listen: t[0].to_string(),
+            lport,
+            connect: t[2].to_string(),
+            cport,
+        });
+    }
+    rules
+}
+
+fn netsh_pp(args: Vec<String>) -> bool {
+    match Command::new("netsh")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+    {
+        Ok(s) => s.success(),
+        Err(_) => false,
+    }
+}
+
+fn pp_delete(family: &str, r: &PpRule) -> bool {
+    netsh_pp(vec![
+        "interface".into(),
+        "portproxy".into(),
+        "delete".into(),
+        family.into(),
+        format!("listenaddress={}", r.listen),
+        format!("listenport={}", r.lport),
+    ])
+}
+
+fn pp_add(lan: &str, lport: u16, wsl: &str, cport: u16) -> bool {
+    netsh_pp(vec![
+        "interface".into(),
+        "portproxy".into(),
+        "add".into(),
+        "v4tov4".into(),
+        format!("listenaddress={lan}"),
+        format!("listenport={lport}"),
+        format!("connectaddress={wsl}"),
+        format!("connectport={cport}"),
+    ])
+}
+
+fn port_open(ip: &str, port: u16) -> bool {
+    let addr: SocketAddr = match format!("{ip}:{port}").parse() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(700)).is_ok()
+}
+
+fn primary_lan_ip() -> String {
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            s.local_addr()
+        })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default()
+}
+
+fn managed_connect_port(lport: u16) -> u16 {
+    MANAGED_PORTS
+        .iter()
+        .find(|(p, _)| *p == lport)
+        .map(|(_, c)| *c)
+        .unwrap_or(lport)
+}
+
+fn native_fix_ports<F: Fn(String)>(log: F) -> i32 {
+    let lan = primary_lan_ip();
+    let wsl = wsl_ip();
+    if lan.is_empty() || wsl.is_empty() {
+        log(format!(
+            "[FAIL] cannot resolve addresses (lan='{lan}' wsl='{wsl}')"
+        ));
+        return 1;
+    }
+    log(format!("host {lan} -> wsl {wsl}"));
+
+    // 1. drop legacy ports left by older setups on the current listen address
+    for r in pp_rows("v4tov4") {
+        if r.listen == lan && PRUNE_PORTS.contains(&r.lport) {
+            if pp_delete("v4tov4", &r) {
+                log(format!("  pruned legacy {lan}:{}", r.lport));
+            } else {
+                log(format!("  [FAIL] could not prune {lan}:{}", r.lport));
+            }
+        }
+    }
+
+    // 2. drop managed rules that listen elsewhere or point at a stale guest
+    for r in pp_rows("v4tov4") {
+        if !MANAGED_PORTS.iter().any(|(p, _)| *p == r.lport) {
+            continue;
+        }
+        let expect_cport = managed_connect_port(r.lport);
+        if r.listen != lan {
+            if pp_delete("v4tov4", &r) {
+                log(format!(
+                    "  removed stale listen {}:{}",
+                    r.listen, r.lport
+                ));
+            }
+        } else if r.connect != wsl || r.cport != expect_cport {
+            if pp_delete("v4tov4", &r) {
+                log(format!(
+                    "  rewiring {}:{} (was {}:{})",
+                    r.listen, r.lport, r.connect, r.cport
+                ));
+            }
+        }
+    }
+
+    // 3. legacy IPv6 seed listener
+    for r in pp_rows("v6tov4") {
+        if r.lport == 6881 && pp_delete("v6tov4", &r) {
+            log(format!("  pruned legacy v6 [{}]:6881", r.listen));
+        }
+    }
+
+    // 4. ensure every managed rule exists
+    let current = pp_rows("v4tov4");
+    for (lport, cport) in MANAGED_PORTS {
+        let ok = current.iter().any(|r| {
+            r.listen == lan && r.lport == lport && r.connect == wsl && r.cport == cport
+        });
+        if ok {
+            continue;
+        }
+        if pp_add(&lan, lport, &wsl, cport) {
+            log(format!("  added {lan}:{lport} -> {wsl}:{cport}"));
+        } else {
+            log(format!(
+                "  [FAIL] could not add {lan}:{lport} -> {wsl}:{cport}"
+            ));
+        }
+    }
+
+    // 5. verify config and live listener
+    let final_rules = pp_rows("v4tov4");
+    let mut failures = 0;
+    for (lport, cport) in MANAGED_PORTS {
+        let cfg = final_rules.iter().any(|r| {
+            r.listen == lan && r.lport == lport && r.connect == wsl && r.cport == cport
+        });
+        let reach = port_open(&lan, lport);
+        if !cfg || !reach {
+            failures += 1;
+        }
+        log(format!(
+            "  {:>5}  config {:<6}  reachable {}",
+            lport,
+            if cfg { "ok" } else { "BAD" },
+            if reach { "yes" } else { "no" }
+        ));
+    }
+
+    if failures == 0 {
+        log("[OK] all managed forwards present and reachable".into());
+        0
+    } else {
+        log(format!("[FAIL] {failures} forward(s) need attention"));
+        1
+    }
+}
+
+fn start_native_fixports() {
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
+    post_to_js("BUSY|1");
+    std::thread::spawn(move || {
+        let t = tx.clone();
+        let code = native_fix_ports(move |line| {
+            let _ = t.send(Msg::Log(line));
+        });
+        let _ = tx.send(Msg::Done(code));
+    });
+}
+
 fn handle_js_command(cmd: &str) {
     let cmd = cmd.trim().trim_matches('"');
     let dir = scripts_dir();
+    // Actions that touch portproxy/DNS/registry need admin. When the window is
+    // not elevated, the .ps1 helpers would relaunch themselves through a
+    // visible PowerShell/UAC prompt, so refuse up front instead.
+    let needs_admin = matches!(cmd, "fixports" | "fixdns" | "watcher" | "ddns" | "revert");
+    if needs_admin && !is_admin() {
+        let tx = TX.lock().unwrap().as_ref().cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(Msg::Log(
+                "[FAIL] this window is not elevated - close it and rerun dmc-netapp.exe (accept the UAC prompt)"
+                    .to_string(),
+            ));
+        }
+        return;
+    }
     match cmd {
-        "fixports" => start_action(Action {
-            label: "Fix Ports",
-            script: dir.join("Repair-DmcPortProxy.ps1"),
-            args: &["-Mode", "PortProxy", "-NoNotify"],
-        }),
+        "fixports" => start_native_fixports(),
         "fixdns" => start_action(Action {
             label: "Fix DNS",
             script: dir.join("Repair-DmcPortProxy.ps1"),
@@ -897,6 +1250,20 @@ fn handle_js_command(cmd: &str) {
         }),
         "refresh" | "ready" => refresh_status(),
         "kill" => kill_child(),
+        // Frameless shell controls (komo-style text buttons).
+        "drag" => unsafe {
+            let hwnd = *HWND_MAIN.lock().unwrap() as HWND;
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        },
+        "win-min" => unsafe {
+            let hwnd = *HWND_MAIN.lock().unwrap() as HWND;
+            ShowWindow(hwnd, SW_MINIMIZE);
+        },
+        "win-close" => unsafe {
+            let hwnd = *HWND_MAIN.lock().unwrap() as HWND;
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        },
         _ => {}
     }
 }
@@ -938,8 +1305,16 @@ fn drain_channel() {
 static RX: Mutex<Option<Receiver<Msg>>> = Mutex::new(None);
 static LAST_REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
 
-const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+const WM_CLOSE: u32 = 0x0010;
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const HTCAPTION: usize = 2;
+const SW_MINIMIZE: i32 = 6;
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWCP_ROUND: i32 = 2;
+const CS_DROPSHADOW: u32 = 0x0002_0000;
 
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
@@ -1018,12 +1393,14 @@ fn main() {
         dbglog(&format!("PANIC: {info}"));
     }));
     dbglog(&format!("main start admin={}", is_admin()));
-    // NOTE: --disable-gpu via WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS was tested
-    // 2026-12-11 and did NOT fix the white screen (browser child exits ~1s
-    // after spawn either way). Left unset.
-    // DMC_NETAPP_NO_ELEVATE=1 skips self-elevation (diagnostic: WebView2
-    // browser child dies ~1s after spawn when elevated; testing unelevated).
-    // Status still works unelevated; fix actions need admin and will fail.
+    // Headless mode for verification: run the native portproxy repair and exit.
+    if std::env::args().any(|a| a == "--fixports") {
+        let code = native_fix_ports(|line| dbglog(&format!("CLI {line}")));
+        std::process::exit(code);
+    }
+    // Normal launch is elevated: fixing portproxy/DNS needs admin. Set
+    // DMC_NETAPP_NO_ELEVATE=1 to keep the window unelevated (read-only mode;
+    // actions are refused with a log message).
     let no_elevate = std::env::var_os("DMC_NETAPP_NO_ELEVATE").is_some();
     if !no_elevate && !is_admin() && relaunch_elevated() {
         return;
@@ -1041,7 +1418,7 @@ fn main() {
         let class_name = wide("DmcNetAppWin");
         let wcx = WNDCLASSEXW {
             size: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
+            style: CS_DROPSHADOW,
             lpfn_wnd_proc: wnd_proc as *const () as usize,
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
@@ -1056,16 +1433,24 @@ fn main() {
         if RegisterClassExW(&wcx) == 0 {
             std::process::exit(1);
         }
-        let title = wide("DMC Network Scripts");
+        let title = wide("DMC Network");
+        // Frameless komo-style shell: WS_POPUP, taskbar presence via
+        // WS_EX_APPWINDOW, centered on the primary work area.
+        let win_w = 434;
+        let win_h = 690;
+        let sw = GetSystemMetrics(0);
+        let sh = GetSystemMetrics(1);
+        let win_x = ((sw - win_w) / 2).max(0);
+        let win_y = ((sh - win_h) / 2).max(0);
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_APPWINDOW,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            100,
-            100,
-            860,
-            600,
+            WS_POPUP | WS_VISIBLE,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
@@ -1074,6 +1459,8 @@ fn main() {
         if hwnd.is_null() {
             std::process::exit(1);
         }
+        // Windows 11 rounded corners on the frameless shell.
+        set_round_corners(hwnd);
         *HWND_MAIN.lock().unwrap() = hwnd as usize;
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
@@ -1138,142 +1525,4 @@ fn main() {
     }
 }
 
-const HTML: &str = r##"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>DMC Network Scripts</title>
-<style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    font-family: "Segoe UI", system-ui, sans-serif;
-    background: linear-gradient(160deg, #141824 0%, #1b2132 55%, #211a2e 100%);
-    color: #d7dce8; height: 100vh; display: flex; flex-direction: column;
-    padding: 18px 20px 14px; user-select: none; overflow: hidden;
-  }
-  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 12px; }
-  header h1 { font-size: 20px; font-weight: 600; letter-spacing: .2px; }
-  header .sub { font-size: 12px; color: #8b93a7; }
-  #status {
-    background: rgba(255,255,255,.045); border: 1px solid rgba(255,255,255,.08);
-    border-radius: 12px; padding: 12px 16px; margin-bottom: 14px;
-    font-size: 13px; line-height: 1.55;
-  }
-  .row { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; overflow: hidden; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; background: #5b6478; transform: translateY(-1px); }
-  .dot.ok { background: #3ddc84; box-shadow: 0 0 8px rgba(61,220,132,.55); }
-  .dot.bad { background: #ff5c7a; box-shadow: 0 0 8px rgba(255,92,122,.45); }
-  .lbl { color: #8b93a7; width: 150px; flex: 0 0 auto; }
-  .val { color: #eef1f8; font-family: Consolas, monospace; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; }
-  #buttons { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; align-items: center; }
-  button {
-    font: inherit; font-size: 13.5px; font-weight: 600; color: #eef1f8;
-    background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.13);
-    padding: 9px 16px; border-radius: 10px; cursor: pointer;
-    transition: background .15s, transform .05s, opacity .15s;
-  }
-  button:hover:not(:disabled) { background: rgba(255,255,255,.14); }
-  button:active:not(:disabled) { transform: translateY(1px); }
-  button:disabled { opacity: .35; cursor: default; }
-  button.primary { background: #4f6bed; border-color: #4f6bed; }
-  button.primary:hover:not(:disabled) { background: #617cf2; }
-  button.danger { background: rgba(255,92,122,.16); border-color: rgba(255,92,122,.45); color: #ffb3c1; }
-  button.danger:hover:not(:disabled) { background: rgba(255,92,122,.28); }
-  #spinner {
-    width: 18px; height: 18px; border-radius: 50%; flex: 0 0 auto;
-    border: 2.5px solid rgba(255,255,255,.18); border-top-color: #8fb0ff;
-    animation: spin .7s linear infinite; visibility: hidden;
-  }
-  body.busy #spinner { visibility: visible; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  #logwrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-  #log {
-    flex: 1; min-height: 0; overflow-y: auto; background: rgba(0,0,0,.38);
-    border: 1px solid rgba(255,255,255,.08); border-radius: 12px; padding: 10px 14px;
-    font-family: Consolas, monospace; font-size: 12.5px; line-height: 1.5;
-    color: #b9c2d6; white-space: pre-wrap; word-break: break-all; user-select: text;
-  }
-  #log .ok { color: #5eeaa5; }
-  #log .fail { color: #ff7d95; }
-  #log .head { color: #e8edf7; font-weight: 600; }
-  footer { margin-top: 8px; font-size: 11.5px; color: #6d7689; }
-</style>
-</head>
-<body>
-  <header><h1>DMC Network</h1><span class="sub">scripts launcher &middot; status auto-refreshes every 15s</span></header>
-
-  <div id="status">
-    <div class="row"><span class="dot" id="d-lan"></span><span class="lbl">LAN IP</span><span class="val" id="v-lan">…</span></div>
-    <div class="row"><span class="dot" id="d-wsl"></span><span class="lbl">WSL IP</span><span class="val" id="v-wsl">…</span></div>
-    <div class="row"><span class="dot" id="d-dns"></span><span class="lbl">Adapter DNS</span><span class="val" id="v-dns">…</span></div>
-    <div class="row"><span class="dot" id="d-nrpt"></span><span class="lbl">NRPT &lsquo;.&rsquo;</span><span class="val" id="v-nrpt">…</span></div>
-    <div class="row"><span class="dot" id="d-pp"></span><span class="lbl">Portproxy (LAN IP:443)</span><span class="val" id="v-pp">…</span></div>
-    <div class="row"><span class="dot" id="d-dmc"></span><span class="lbl">home.example.com</span><span class="val" id="v-dmc">…</span></div>
-  </div>
-
-  <div id="buttons">
-    <button class="primary" data-cmd="fixports">Fix Ports</button>
-    <button class="primary" data-cmd="fixdns">Fix DNS</button>
-    <button data-cmd="watcher">Run Watcher</button>
-    <button data-cmd="ddns">Update DDNS</button>
-    <button class="danger" data-cmd="revert">Revert DNS</button>
-    <button data-cmd="refresh">Refresh</button>
-    <button class="danger" data-cmd="kill">Kill</button>
-    <div id="spinner" title="running"></div>
-  </div>
-
-  <div id="logwrap"><div id="log"></div></div>
-  <footer>Buttons run the existing scripts in scripts with -NoNotify. Status is read natively (no PowerShell).</footer>
-
-<script>
-  const logEl = document.getElementById('log');
-  const buttons = document.querySelectorAll('button');
-  function send(cmd) { window.chrome.webview.postMessage(cmd); }
-  function addLog(text) {
-    const div = document.createElement('div');
-    if (text.indexOf('[OK]') >= 0 || text.indexOf('=== Done (OK') >= 0) div.className = 'ok';
-    else if (text.indexOf('[FAIL]') >= 0 || text.indexOf('FAIL') >= 0 || text.indexOf('FAILED') >= 0) div.className = 'fail';
-    else if (text.indexOf('===') >= 0) div.className = 'head';
-    div.textContent = text;
-    logEl.appendChild(div);
-    while (logEl.children.length > 600) logEl.removeChild(logEl.firstChild);
-    logEl.scrollTop = logEl.scrollHeight;
-  }
-  function setDot(id, ok) {
-    const el = document.getElementById(id);
-    el.className = 'dot ' + (ok ? 'ok' : 'bad');
-  }
-  function setStatus(parts) {
-    const lan = parts[0] || '', wsl = parts[1] || '', dns = parts[2] || '',
-          nrpt = parts[3] || '', pp = parts[4] || '0', dmc = parts[5] || '';
-    const has = (list, ip) => ip !== '' && list.split(',').some(x => x.trim() === ip);
-    document.getElementById('v-lan').textContent = lan || '(none)';
-    document.getElementById('v-wsl').textContent = wsl || '(not running)';
-    document.getElementById('v-dns').textContent = dns || '(DHCP)';
-    document.getElementById('v-nrpt').textContent = nrpt || '(none)';
-    document.getElementById('v-pp').textContent = pp === '1' ? 'present' : 'MISSING';
-    document.getElementById('v-dmc').textContent = dmc || '(unresolved)';
-    setDot('d-lan', lan !== '');
-    setDot('d-wsl', wsl !== '');
-    setDot('d-dns', has(dns, wsl));
-    setDot('d-nrpt', has(nrpt, wsl));
-    setDot('d-pp', pp === '1');
-    setDot('d-dmc', dmc !== '' && dmc === lan);
-  }
-  function setBusy(b) {
-    document.body.classList.toggle('busy', b);
-    buttons.forEach(btn => { if (btn.dataset.cmd !== 'kill') btn.disabled = b; });
-  }
-  buttons.forEach(btn => btn.addEventListener('click', () => send(btn.dataset.cmd)));
-  window.chrome.webview.addEventListener('message', (e) => {
-    const msg = String(e.data);
-    if (msg.indexOf('LOG|') === 0) addLog(msg.slice(4));
-    else if (msg.indexOf('STATUS|') === 0) setStatus(msg.slice(7).split('|'));
-    else if (msg === 'BUSY|1') setBusy(true);
-    else if (msg === 'BUSY|0') setBusy(false);
-  });
-  send('ready');
-</script>
-</body>
-</html>"##;
+const HTML: &str = include_str!("../ui.html");
