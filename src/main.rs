@@ -1,15 +1,18 @@
-//! DMC Network Scripts — tiny std-only Win32 launcher for the network
-//! maintenance scripts in %USERPROFILE%\scripts.
-//!
-//! No crates: hand-written Win32 FFI, single file. The app relaunches
-//! itself elevated, shows live status (LAN / WSL / DNS / NRPT /
-//! portproxy / Porkbun resolution) and runs the existing scripts,
-//! streaming their output into the log pane. Secrets stay in the
-//! scripts' own loaders (%USERPROFILE%\.env) — nothing secret here.
-
 #![windows_subsystem = "windows"]
+//! DMC Network Scripts — tiny std-only Win32 + WebView2 launcher for the
+//! network maintenance scripts in %USERPROFILE%\scripts.
+//!
+//! Format follows komo (WaitForMeKomorebi): a single embedded HTML/CSS/JS
+//! page (dark, status dots, action buttons, streaming log pane, CSS
+//! spinner) hosted in the OS WebView2 runtime — no Electron, no crates.
+//! The Rust side does status natively (GetAdaptersAddresses, registry
+//! NRPT, getaddrinfo) and spawns the existing .ps1 scripts for the
+//! actual multi-step operations (pwsh is their runtime, nothing more).
+//! No secrets in the app: scripts load %USERPROFILE%\.env themselves.
+
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader};
+use std::net::UdpSocket;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,35 +21,26 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 type HWND = *mut c_void;
+type HRESULT = i32;
+const S_OK: HRESULT = 0;
+const E_NOINTERFACE: HRESULT = -2147461262;
 
-const WS_CHILD: u32 = 0x4000_0000;
-const WS_VISIBLE: u32 = 0x1000_0000;
-const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
-const WS_VSCROLL: u32 = 0x0020_0000;
-const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
-const COLOR_WINDOW: usize = 5;
-
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
-const WM_COMMAND: u32 = 0x0111;
+const WM_SIZE: u32 = 0x0005;
 const WM_TIMER: u32 = 0x0113;
-
-const LB_ADDSTRING: usize = 0x0180;
-const LB_SETTOPINDEX: usize = 0x0197;
-const LB_GETCOUNT: usize = 0x018B;
-
-const ID_FIX_PORTS: usize = 1001;
-const ID_FIX_DNS: usize = 1002;
-const ID_WATCHER: usize = 1003;
-const ID_DDNS: usize = 1004;
-const ID_REVERT: usize = 1005;
-const ID_REFRESH: usize = 1006;
-const ID_KILL: usize = 1007;
-const ID_STATUS: usize = 1008;
-const ID_LOG: usize = 1009;
-const ID_SPIN: usize = 1010;
-
+const SW_SHOWNORMAL: i32 = 1;
 const TIMER_ID: usize = 1;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct RECT {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
 
 #[repr(C)]
 struct WNDCLASSEXW {
@@ -76,7 +70,22 @@ struct MSG {
     l_private: u32,
 }
 
-#[link(name = "shell32")]
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+const IID_UNKNOWN: Guid = Guid {
+    d1: 0,
+    d2: 0,
+    d3: 0,
+    d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+};
+
+#[link(name = "advapi32")]
 extern "system" {
     fn RegisterClassExW(wcx: *const WNDCLASSEXW) -> u16;
     fn CreateWindowExW(
@@ -98,15 +107,46 @@ extern "system" {
     fn TranslateMessage(msg: *const MSG) -> i32;
     fn DispatchMessageW(msg: *const MSG) -> isize;
     fn PostQuitMessage(exit_code: i32);
-    fn SendMessageW(hwnd: HWND, msg: usize, w_param: usize, l_param: isize) -> isize;
-    fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
-    fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
     fn LoadCursorW(instance: *mut c_void, name: *const u16) -> *mut c_void;
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn SetTimer(hwnd: HWND, id: usize, elapse: u32, proc: *mut c_void) -> usize;
     fn KillTimer(hwnd: HWND, id: usize) -> i32;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
     fn UpdateWindow(hwnd: HWND) -> i32;
+    fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, typ: u32) -> i32;
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn RegOpenKeyExW(
+        key: *mut c_void,
+        subkey: *const u16,
+        options: u32,
+        sam: u32,
+        result: *mut *mut c_void,
+    ) -> i32;
+    fn RegEnumKeyExW(
+        key: *mut c_void,
+        index: u32,
+        name: *mut u16,
+        name_len: *mut u32,
+        reserved: *mut u32,
+        class: *mut u16,
+        class_len: *mut u32,
+        last_write: *mut i64,
+    ) -> i32;
+    fn RegQueryValueExW(
+        key: *mut c_void,
+        value_name: *const u16,
+        reserved: *mut u32,
+        value_type: *mut u32,
+        data: *mut u8,
+        data_len: *mut u32,
+    ) -> i32;
+    fn RegCloseKey(key: *mut c_void) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
     fn ShellExecuteW(
         hwnd: HWND,
         op: *const u16,
@@ -117,27 +157,236 @@ extern "system" {
     ) -> isize;
 }
 
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> HRESULT;
+    fn CoTaskMemFree(ptr: *mut c_void);
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-// ---------- shared UI state (single UI thread touches these) ----------
-struct UiState {
-    hwnd_log: HWND,
-    hwnd_status: HWND,
-    hwnd_spin: HWND,
-    buttons: Vec<HWND>,
-    rx: Receiver<Msg>,
-    busy: bool,
-    child_pid: Option<u32>,
-    last_status: Instant,
-    tick: u32,
+fn dbglog(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("dmc-netapp-debug.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
 }
 
-// HWNDs are only ever used on the UI thread (window proc + timer holding
-// this mutex); the marker just satisfies Mutex<T>: Sync for the static.
-unsafe impl Send for UiState {}
+// ---------- COM helpers ----------
+unsafe fn vtbl_call(this: *mut c_void, idx: usize) -> *const c_void {
+    let vtbl = *(this as *const *const c_void);
+    *((vtbl as *const *const c_void).add(idx))
+}
 
+macro_rules! com_fn {
+    ($ty:ty, $this:expr, $idx:expr) => {{
+        let f: $ty = std::mem::transmute(vtbl_call($this, $idx));
+        f
+    }};
+}
+
+type FnNoArgs3 = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT;
+
+fn qi_impl(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    unsafe {
+        if *riid == IID_UNKNOWN {
+            *ppv = this;
+            0 // AddRef intentionally not tracked (handlers are leaked intentionally)
+        } else {
+            *ppv = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+}
+unsafe extern "system" fn qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    qi_impl(this, riid, ppv)
+}
+unsafe extern "system" fn add_ref(_this: *mut c_void) -> u32 {
+    1
+}
+unsafe extern "system" fn release(_this: *mut c_void) -> u32 {
+    0
+}
+unsafe extern "system" fn invoke_env(_this: *mut c_void, hr: HRESULT, env: *mut c_void) -> HRESULT {
+    dbglog(&format!("invoke_env hr={hr:#x} env_null={}", env.is_null()));
+    if hr == 0 && !env.is_null() {
+        *ENV_PTR.lock().unwrap() = env as usize;
+        let hwnd = *HWND_MAIN.lock().unwrap();
+        let handler = leak_handler_ctrl();
+        // ICoreWebView2Environment::CreateCoreWebView2Controller (idx 3)
+        type F = unsafe extern "system" fn(*mut c_void, HWND, *mut c_void) -> HRESULT;
+        let f: F = std::mem::transmute(vtbl_call(env, 3));
+        f(env, hwnd as *mut c_void, handler);
+    }
+    S_OK
+}
+
+// Controller completed: Invoke(this, hr, controller)
+unsafe extern "system" fn invoke_ctrl(_this: *mut c_void, hr: HRESULT, ctrl: *mut c_void) -> HRESULT {
+    dbglog(&format!("invoke_ctrl hr={hr:#x} ctrl_null={}", ctrl.is_null()));
+    if hr == 0 && !ctrl.is_null() {
+        *CTRL_PTR.lock().unwrap() = ctrl as usize;
+        // get_CoreWebView2 (idx 25)
+        type FGet = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+        let get_f: FGet = std::mem::transmute(vtbl_call(ctrl, 25));
+        let mut webview: *mut c_void = std::ptr::null_mut();
+        if get_f(ctrl, &mut webview) == 0 && !webview.is_null() {
+            *WV_PTR.lock().unwrap() = webview as usize;
+            setup_webview(ctrl, webview);
+        }
+    }
+    S_OK
+}
+
+// WebMessageReceived: Invoke(this, sender(webview), args)
+unsafe extern "system" fn invoke_msg(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
+    if !args.is_null() {
+        // ICoreWebView2WebMessageReceivedEventArgs::TryGetWebMessageAsString (idx 5)
+        type FTry = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HRESULT;
+        let f: FTry = std::mem::transmute(vtbl_call(args, 5));
+        let mut pwstr: *mut u16 = std::ptr::null_mut();
+        if f(args, &mut pwstr) == 0 && !pwstr.is_null() {
+            let s = pwstr_to_string(pwstr);
+            CoTaskMemFree(pwstr as *mut c_void);
+            handle_js_command(&s);
+        }
+    }
+    S_OK
+}
+
+#[repr(C)]
+struct EnvVtbl {
+    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    addref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    invoke: unsafe extern "system" fn(*mut c_void, HRESULT, *mut c_void) -> HRESULT,
+}
+#[repr(C)]
+struct CtrlVtbl {
+    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    addref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    invoke: unsafe extern "system" fn(*mut c_void, HRESULT, *mut c_void) -> HRESULT,
+}
+#[repr(C)]
+struct MsgVtbl {
+    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    addref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    invoke: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
+}
+#[repr(C)]
+struct EnvHandler {
+    vtbl: *const EnvVtbl,
+}
+#[repr(C)]
+struct CtrlHandler {
+    vtbl: *const CtrlVtbl,
+}
+#[repr(C)]
+struct MsgHandler {
+    vtbl: *const MsgVtbl,
+}
+
+static ENV_VTBL: EnvVtbl = EnvVtbl { qi, addref: add_ref, release, invoke: invoke_env };
+static CTRL_VTBL: CtrlVtbl = CtrlVtbl { qi, addref: add_ref, release, invoke: invoke_ctrl };
+static MSG_VTBL: MsgVtbl = MsgVtbl { qi, addref: add_ref, release, invoke: invoke_msg };
+
+static ENV_PTR: Mutex<usize> = Mutex::new(0);
+static CTRL_PTR: Mutex<usize> = Mutex::new(0);
+static WV_PTR: Mutex<usize> = Mutex::new(0);
+static HWND_MAIN: Mutex<usize> = Mutex::new(0);
+
+fn leak_handler_env() -> *mut c_void {
+    Box::leak(Box::new(EnvHandler { vtbl: &ENV_VTBL })) as *mut EnvHandler as *mut c_void
+}
+fn leak_handler_ctrl() -> *mut c_void {
+    Box::leak(Box::new(CtrlHandler { vtbl: &CTRL_VTBL })) as *mut CtrlHandler as *mut c_void
+}
+fn leak_handler_msg() -> *mut c_void {
+    Box::leak(Box::new(MsgHandler { vtbl: &MSG_VTBL })) as *mut MsgHandler as *mut c_void
+}
+
+fn pwstr_to_string(p: *const u16) -> String {
+    let mut units = Vec::new();
+    let mut i = 0usize;
+    loop {
+        let c = unsafe { *p.add(i) };
+        if c == 0 {
+            break;
+        }
+        units.push(c);
+        i += 1;
+        if i > 1_000_000 {
+            break;
+        }
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn set_bounds(ctrl: *mut c_void) {
+    let hwnd = *HWND_MAIN.lock().unwrap() as HWND;
+    let mut r = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut r);
+        // ICoreWebView2Controller::put_Bounds (idx 6)
+        type F = unsafe extern "system" fn(*mut c_void, RECT) -> HRESULT;
+        let f: F = std::mem::transmute(vtbl_call(ctrl, 6));
+        f(ctrl, r);
+    }
+}
+
+fn setup_webview(ctrl: *mut c_void, webview: *mut c_void) {
+    unsafe {
+        set_bounds(ctrl);
+        // get_Settings (idx 3)
+        type FGet = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+        let get_f: FGet = std::mem::transmute(vtbl_call(webview, 3));
+        let mut settings: *mut c_void = std::ptr::null_mut();
+        if get_f(webview, &mut settings) == 0 && !settings.is_null() {
+            // put_IsWebMessageEnabled (idx 6) = TRUE
+            type FPut = unsafe extern "system" fn(*mut c_void, i32) -> HRESULT;
+            let put_enable: FPut = std::mem::transmute(vtbl_call(settings, 6));
+            put_enable(settings, 1);
+            // put_IsZoomControlEnabled (idx 18) = FALSE
+            let put_zoom: FPut = std::mem::transmute(vtbl_call(settings, 18));
+            put_zoom(settings, 0);
+        }
+        // add_WebMessageReceived (idx 34)
+        type FAdd = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HRESULT;
+        let add_f: FAdd = std::mem::transmute(vtbl_call(webview, 34));
+        let mut token: i64 = 0;
+        add_f(webview, leak_handler_msg(), &mut token);
+        // NavigateToString (idx 6)
+        type FNav = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
+        let nav_f: FNav = std::mem::transmute(vtbl_call(webview, 6));
+        let html = wide(HTML);
+        nav_f(webview, html.as_ptr());
+    }
+}
+
+fn post_to_js(text: &str) {
+    let wv = *WV_PTR.lock().unwrap();
+    if wv == 0 {
+        return;
+    }
+    unsafe {
+        // ICoreWebView2::PostWebMessageAsString (idx 33)
+        type F = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
+        let f: F = std::mem::transmute(vtbl_call(wv as *mut c_void, 33));
+        let w = wide(text);
+        f(wv as *mut c_void, w.as_ptr());
+    }
+}
+
+// ---------- app state / messaging ----------
 enum Msg {
     Log(String),
     Done(i32),
@@ -147,65 +396,22 @@ enum Msg {
 #[derive(Default, Clone)]
 struct Status {
     lan: String,
-    iface: String,
+    wsl: String,
     dns: String,
     nrpt: String,
     dmc: String,
-    wsl: String,
     portproxy_ok: bool,
 }
 
-static UI: Mutex<Option<UiState>> = Mutex::new(None);
 static TX: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
-
-fn set_text(hwnd: HWND, text: &str) {
-    let w = wide(text);
-    unsafe {
-        SetWindowTextW(hwnd, w.as_ptr());
-    }
-}
-
-fn add_log(hwnd_log: HWND, line: &str) {
-    let w = wide(line);
-    unsafe {
-        SendMessageW(hwnd_log, LB_ADDSTRING, 0, w.as_ptr() as isize);
-        let count = SendMessageW(hwnd_log, LB_GETCOUNT, 0, 0);
-        if count > 0 {
-            SendMessageW(hwnd_log, LB_SETTOPINDEX, (count - 1) as usize, 0);
-        }
-    }
-}
-
-fn dot(ok: bool) -> &'static str {
-    if ok { "[OK] " } else { "[--] " }
-}
-
-fn status_text(s: &Status) -> String {
-    let dns_ok = !s.wsl.is_empty() && s.dns.split(',').any(|d| d.trim() == s.wsl);
-    let nrpt_ok = !s.wsl.is_empty() && s.nrpt.split(',').any(|d| d.trim() == s.wsl);
-    format!(
-        "{0}LAN {1} ({2})\r\n{3}WSL {4}\r\n{5}Adapter DNS: {6}\r\n{7}NRPT '.': {8}\r\n{9}Portproxy on LAN IP: {10}\r\n{11}home.example.com @1.1.1.1: {12}",
-        dot(!s.lan.is_empty()),
-        s.lan,
-        s.iface,
-        dot(!s.wsl.is_empty()),
-        s.wsl,
-        dot(dns_ok),
-        s.dns,
-        dot(nrpt_ok),
-        s.nrpt,
-        dot(s.portproxy_ok),
-        if s.portproxy_ok { "present" } else { "MISSING" },
-        dot(!s.dmc.is_empty() && s.dmc == s.lan),
-        s.dmc
-    )
-}
+static BUSY: AtomicBool = AtomicBool::new(false);
+static CHILD_PID: Mutex<Option<u32>> = Mutex::new(None);
 
 fn run_output(program: &str, args: &[&str]) -> String {
     match Command::new(program)
         .args(args)
-        .creation_flags(0x0800_0000)
         .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
         Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -213,27 +419,33 @@ fn run_output(program: &str, args: &[&str]) -> String {
     }
 }
 
+// Native status (no pwsh): UDP-connect trick for the primary LAN IPv4,
+// GetAdaptersAddresses for that adapter's DNS servers, registry for
+// NRPT, system resolver (getaddrinfo via std) for dmc, wsl.exe and
+// netsh.exe child processes for WSL IP / portproxy presence.
 fn load_status() -> Status {
-    let ps = "$ad=Get-NetAdapter -Physical|Where-Object Status -eq 'Up'|Select-Object -First 1;\
-$ip=Get-NetIPAddress -InterfaceAlias $ad.Name -AddressFamily IPv4|Where-Object {$_.IPAddress -notlike '169.254.*' -and $_.IPAddress -ne '127.0.0.1'}|Select-Object -First 1;\
-$dns=(Get-DnsClientServerAddress -InterfaceAlias $ad.Name -AddressFamily IPv4).ServerAddresses -join ',';\
-$nrpt=((Get-DnsClientNrptRule|Where-Object {$_.Namespace -eq '.'}).NameServers)-join ',';\
-$dmc=((Resolve-DnsName home.example.com -Server 1.1.1.1 -Type A -DnsOnly -ErrorAction SilentlyContinue).IPAddress)-join ',';\
-\"LAN=$($ip.IPAddress)\";\"IFACE=$($ad.Name)\";\"DNS=$dns\";\"NRPT=$nrpt\";\"DMC=$dmc\"";
-    let out = run_output("pwsh", &["-NoProfile", "-Command", ps]);
+    dbglog("load_status start");
     let mut st = Status::default();
-    for line in out.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            match k.trim() {
-                "LAN" => st.lan = v.trim().to_string(),
-                "IFACE" => st.iface = v.trim().to_string(),
-                "DNS" => st.dns = v.trim().to_string(),
-                "NRPT" => st.nrpt = v.trim().to_string(),
-                "DMC" => st.dmc = v.trim().to_string(),
-                _ => {}
-            }
-        }
-    }
+    // primary LAN IPv4 via UDP socket (no packets leave the host)
+    let lan_ip = UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            s.local_addr()
+        })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
+    st.lan = lan_ip.clone();
+    st.dns = adapter_dns_for(&lan_ip);
+    dbglog("load_status after adapter_dns_for");
+    st.nrpt = nrpt_dot_servers();
+    dbglog("load_status after nrpt");
+    st.dmc = std::net::ToSocketAddrs::to_socket_addrs(&("home.example.com", 443))
+        .ok()
+        .and_then(|mut it| it.find_map(|a| match a.ip() {
+            std::net::IpAddr::V4(v4) => Some(v4.to_string()),
+            _ => None,
+        }))
+        .unwrap_or_default();
     let wsl_out = run_output("wsl.exe", &["-d", "Ubuntu", "hostname", "-I"]);
     st.wsl = wsl_out.split_whitespace().next().unwrap_or("").to_string();
     if !st.lan.is_empty() {
@@ -241,6 +453,144 @@ $dmc=((Resolve-DnsName home.example.com -Server 1.1.1.1 -Type A -DnsOnly -ErrorA
         st.portproxy_ok = pp.lines().any(|l| l.contains(&st.lan) && l.contains("443"));
     }
     st
+}
+
+fn adapter_dns_for(want_ip: &str) -> String {
+    // Native ipconfig.exe parsing (no pwsh): find the adapter block that
+    // carries want_ip and read its DNS Servers lines from it.
+    dbglog("adapter_dns_for ipconfig start");
+    let out = run_output("ipconfig", &[]);
+    let mut blocks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in out.lines() {
+        if line.ends_with(':') && line.to_lowercase().contains("adapter") {
+            if !cur.is_empty() {
+                blocks.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    if !cur.is_empty() {
+        blocks.push(cur);
+    }
+    let mut fallback = String::new();
+    for b in &blocks {
+        let mut ips: Vec<String> = Vec::new();
+        let mut dnss: Vec<String> = Vec::new();
+        let mut in_dns = false;
+        for line in b.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("IPv4 Address") {
+                if let Some(ip) = v.split(':').nth(1) {
+                    ips.push(ip.trim().to_string());
+                }
+                in_dns = false;
+            } else if t.starts_with("DNS Servers") {
+                in_dns = true;
+                if let Some(first) = t.split(':').nth(1) {
+                    let f = first.trim();
+                    if !f.is_empty() {
+                        dnss.push(f.to_string());
+                    }
+                }
+            } else if in_dns {
+                let tok: Vec<&str> = t.split_whitespace().collect();
+                if tok.len() == 1 && tok[0].parse::<std::net::Ipv4Addr>().is_ok() {
+                    dnss.push(tok[0].to_string());
+                } else {
+                    in_dns = false;
+                }
+            }
+        }
+        if ips.iter().any(|x| x == want_ip) {
+            dbglog("adapter_dns_for matched adapter block");
+            return dnss.join(",");
+        }
+        if fallback.is_empty() && !ips.is_empty() && !dnss.is_empty() {
+            fallback = dnss.join(",");
+        }
+    }
+    dbglog("adapter_dns_for done (fallback)");
+    fallback
+}
+
+fn reg_string(key: *mut c_void, name: &str) -> Option<String> {
+    unsafe {
+        let mut ty: u32 = 0;
+        let mut bytes = vec![0u8; 8192];
+        let mut len: u32 = bytes.len() as u32;
+        let n = wide(name);
+        let rc = RegQueryValueExW(key, n.as_ptr(), std::ptr::null_mut(), &mut ty, bytes.as_mut_ptr(), &mut len);
+        if rc != 0 {
+            return None;
+        }
+        bytes.truncate(len as usize);
+        if ty == 7 {
+            // REG_MULTI_SZ -> comma join
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let s = String::from_utf16_lossy(&units);
+            Some(s.split('\0').filter(|x| !x.is_empty()).collect::<Vec<_>>().join(","))
+        } else {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            Some(String::from_utf16_lossy(&units).trim_matches('\0').to_string())
+        }
+    }
+}
+
+fn nrpt_dot_servers() -> String {
+    unsafe {
+        let root = 0x8000_0002usize as *mut c_void; // HKEY_LOCAL_MACHINE
+        let path = wide(r"SOFTWARE\Policies\Microsoft\Windows NT\DnsClient\DnsPolicyConfig");
+        let mut key: *mut c_void = std::ptr::null_mut();
+        if RegOpenKeyExW(root, path.as_ptr(), 0, 0x20019, &mut key) != 0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut idx = 0u32;
+        loop {
+            let mut name_buf = vec![0u16; 512];
+            let mut name_len: u32 = name_buf.len() as u32;
+            let rc = RegEnumKeyExW(
+                key,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if rc != 0 {
+                break;
+            }
+            idx += 1;
+            let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let mut sub: *mut c_void = std::ptr::null_mut();
+            let sub_w = wide(&sub_name);
+            if RegOpenKeyExW(key, sub_w.as_ptr(), 0, 0x20019, &mut sub) != 0 {
+                continue;
+            }
+            let ns_name = reg_string(sub, "Name");
+            let ns_servers = reg_string(sub, "NameServers");
+            RegCloseKey(sub);
+            let is_root = matches!(ns_name.as_deref(), Some(".") | Some(""));
+            if is_root {
+                if let Some(srv) = ns_servers {
+                    out = srv.split(|c| c == ';' || c == ',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(",");
+                }
+                break;
+            }
+        }
+        RegCloseKey(key);
+        out
+    }
 }
 
 fn scripts_dir() -> std::path::PathBuf {
@@ -276,10 +626,11 @@ fn spawn_child(tx: Sender<Msg>, action: Action) {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(0x0800_0000);
+        .creation_flags(CREATE_NO_WINDOW);
     match cmd.spawn() {
         Ok(mut child) => {
             let pid = child.id();
+            *CHILD_PID.lock().unwrap() = Some(pid);
             let _ = tx.send(Msg::Log(format!("=== {} ({}) ===", action.label, pid)));
             let mut threads = Vec::new();
             if let Some(out) = child.stdout.take() {
@@ -312,9 +663,6 @@ fn spawn_child(tx: Sender<Msg>, action: Action) {
                 };
                 let _ = tx.send(Msg::Done(code));
             });
-            // pid is reported to the UI thread via the Log line above;
-            // Kill uses the pid parsed there. Store it globally:
-            CHILD_PID.lock().unwrap().replace(pid);
         }
         Err(e) => {
             let _ = tx.send(Msg::Log(format!("=== {} FAILED to start: {e} ===", action.label)));
@@ -323,21 +671,13 @@ fn spawn_child(tx: Sender<Msg>, action: Action) {
     }
 }
 
-static CHILD_PID: Mutex<Option<u32>> = Mutex::new(None);
-static BUSY: AtomicBool = AtomicBool::new(false);
-
 fn start_action(action: Action) {
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
     let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
-    if let Some(ui) = UI.lock().unwrap().as_mut() {
-        ui.busy = true;
-        for b in &ui.buttons {
-            unsafe { EnableWindow(*b, 0) };
-        }
-        set_text(ui.hwnd_spin, "Running...");
-    }
+    post_to_js("BUSY|1");
+    post_to_js(&format!("LOG|=== {} ===\n", action.label));
     std::thread::spawn(move || spawn_child(tx, action));
 }
 
@@ -353,207 +693,125 @@ fn kill_child() {
     if let Some(pid) = CHILD_PID.lock().unwrap().take() {
         let _ = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(0x0800_0000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
 }
 
-fn drain(ui: &mut UiState) {
+fn handle_js_command(cmd: &str) {
+    let cmd = cmd.trim().trim_matches('"');
+    let dir = scripts_dir();
+    match cmd {
+        "fixports" => start_action(Action {
+            label: "Fix Ports",
+            script: dir.join("Repair-DmcPortProxy.ps1"),
+            args: &["-Mode", "PortProxy", "-NoNotify"],
+        }),
+        "fixdns" => start_action(Action {
+            label: "Fix DNS",
+            script: dir.join("Repair-DmcPortProxy.ps1"),
+            args: &["-Mode", "AdGuard", "-NoNotify"],
+        }),
+        "watcher" => start_action(Action {
+            label: "Run Watcher",
+            script: dir.join("Update-OnNetworkChange.ps1"),
+            args: &["-Hidden", "-NoNotify"],
+        }),
+        "ddns" => start_action(Action {
+            label: "Update DDNS",
+            script: dir.join("Update-PorkbunDDNS.ps1"),
+            args: &["-NoNotify"],
+        }),
+        "revert" => start_action(Action {
+            label: "Revert DNS",
+            script: desktop_revert(),
+            args: &["-Force"],
+        }),
+        "refresh" | "ready" => refresh_status(),
+        "kill" => kill_child(),
+        _ => {}
+    }
+}
+
+fn handle_status(st: &Status) {
+    let payload = format!(
+        "STATUS|{}|{}|{}|{}|{}|{}",
+        st.lan, st.wsl, st.dns, st.nrpt, if st.portproxy_ok { "1" } else { "0" }, st.dmc
+    );
+    post_to_js(&payload);
+}
+
+fn drain_channel() {
     let mut msgs = Vec::new();
-    while let Ok(m) = ui.rx.try_recv() {
-        msgs.push(m);
+    {
+        let guard = RX.lock().unwrap();
+        if let Some(rx) = guard.as_ref() {
+            while let Ok(m) = rx.try_recv() {
+                msgs.push(m);
+            }
+        }
     }
     for m in msgs {
         match m {
-            Msg::Log(line) => add_log(ui.hwnd_log, &line),
+            Msg::Log(line) => post_to_js(&format!("LOG|{line}")),
             Msg::Done(code) => {
                 BUSY.store(false, Ordering::SeqCst);
-                ui.busy = false;
-                ui.child_pid = None;
-                CHILD_PID.lock().unwrap().take();
-                for b in &ui.buttons {
-                    unsafe { EnableWindow(*b, 1) };
-                }
-                set_text(ui.hwnd_spin, "");
+                *CHILD_PID.lock().unwrap() = None;
+                post_to_js("BUSY|0");
                 let word = if code == 0 { "OK" } else { "FAIL" };
-                add_log(ui.hwnd_log, &format!("=== Done ({word}, exit {code}) ==="));
+                post_to_js(&format!("LOG|=== Done ({word}, exit {code}) ==="));
                 refresh_status();
             }
-            Msg::Status(st) => {
-                let t = status_text(&st);
-                set_text(ui.hwnd_status, &t);
-                ui.last_status = Instant::now();
-            }
+            Msg::Status(st) => handle_status(&st),
         }
     }
 }
 
-fn make_control(
-    class: &str,
-    text: &str,
-    style: u32,
-    ex: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    parent: HWND,
-    id: usize,
-) -> HWND {
-    let c = wide(class);
-    let t = wide(text);
-    unsafe {
-        CreateWindowExW(
-            ex,
-            c.as_ptr(),
-            t.as_ptr(),
-            style,
-            x,
-            y,
-            w,
-            h,
-            parent,
-            id as *mut c_void,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    }
-}
+static RX: Mutex<Option<Receiver<Msg>>> = Mutex::new(None);
+static LAST_REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
+
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
 
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
-        WM_CREATE => {
-            let child_visible = WS_CHILD | WS_VISIBLE;
-            let hwnd_status = make_control(
-                "STATIC",
-                "Loading status...",
-                child_visible,
-                0,
-                10,
-                8,
-                780,
-                118,
-                hwnd,
-                ID_STATUS,
-            );
-            let labels: [(&str, usize); 7] = [
-                ("Fix Ports", ID_FIX_PORTS),
-                ("Fix DNS", ID_FIX_DNS),
-                ("Run Watcher", ID_WATCHER),
-                ("Update DDNS", ID_DDNS),
-                ("Revert DNS", ID_REVERT),
-                ("Refresh", ID_REFRESH),
-                ("Kill", ID_KILL),
-            ];
-            let mut buttons = Vec::new();
-            for (i, (text, id)) in labels.iter().enumerate() {
-                let b = make_control(
-                    "BUTTON",
-                    text,
-                    child_visible,
-                    0,
-                    10 + (i as i32) * 112,
-                    134,
-                    104,
-                    28,
-                    hwnd,
-                    *id,
-                );
-                buttons.push(b);
-            }
-            let hwnd_spin = make_control(
-                "STATIC",
-                "",
-                child_visible,
-                0,
-                10,
-                168,
-                780,
-                18,
-                hwnd,
-                ID_SPIN,
-            );
-            let hwnd_log = make_control(
-                "LISTBOX",
-                "",
-                child_visible | WS_VSCROLL,
-                WS_EX_CLIENTEDGE,
-                10,
-                190,
-                780,
-                360,
-                hwnd,
-                ID_LOG,
-            );
-            if let Some(ui) = UI.lock().unwrap().as_mut() {
-                ui.hwnd_status = hwnd_status;
-                ui.hwnd_spin = hwnd_spin;
-                ui.hwnd_log = hwnd_log;
-                ui.buttons = buttons;
-            }
-            unsafe {
-                SetTimer(hwnd, TIMER_ID, 200, std::ptr::null_mut());
-            }
-            add_log(hwnd_log, "DMC Network Scripts — pick an action. Scripts run with -NoNotify (no duplicate Gotify pushes).");
-            refresh_status();
+        WM_CREATE => unsafe {
+            SetTimer(hwnd, TIMER_ID, 200, std::ptr::null_mut());
             0
-        }
-        WM_COMMAND => {
-            let id = wp & 0xFFFF;
-            let dir = scripts_dir();
-            match id {
-                ID_FIX_PORTS => start_action(Action {
-                    label: "Fix Ports",
-                    script: dir.join("Repair-DmcPortProxy.ps1"),
-                    args: &["-Mode", "PortProxy", "-NoNotify"],
-                }),
-                ID_FIX_DNS => start_action(Action {
-                    label: "Fix DNS",
-                    script: dir.join("Repair-DmcPortProxy.ps1"),
-                    args: &["-Mode", "AdGuard", "-NoNotify"],
-                }),
-                ID_WATCHER => start_action(Action {
-                    label: "Run Watcher",
-                    script: dir.join("Update-OnNetworkChange.ps1"),
-                    args: &["-Hidden", "-NoNotify"],
-                }),
-                ID_DDNS => start_action(Action {
-                    label: "Update DDNS",
-                    script: dir.join("Update-PorkbunDDNS.ps1"),
-                    args: &["-NoNotify"],
-                }),
-                ID_REVERT => start_action(Action {
-                    label: "Revert DNS",
-                    script: desktop_revert(),
-                    args: &["-Force"],
-                }),
-                ID_REFRESH => refresh_status(),
-                ID_KILL => kill_child(),
-                _ => {}
+        },
+        WM_SIZE => {
+            let ctrl = *CTRL_PTR.lock().unwrap();
+            if ctrl != 0 {
+                set_bounds(ctrl as *mut c_void);
             }
             0
         }
         WM_TIMER => {
-            if let Some(ui) = UI.lock().unwrap().as_mut() {
-                drain(ui);
-                ui.tick += 1;
-                if ui.tick >= 75 && !ui.busy {
-                    ui.tick = 0;
-                    refresh_status();
+            drain_channel();
+            let do_refresh = {
+                let mut last = LAST_REFRESH.lock().unwrap();
+                let due = match *last {
+                    None => true,
+                    Some(t) => t.elapsed() >= std::time::Duration::from_secs(15),
+                };
+                if due {
+                    *last = Some(Instant::now());
                 }
+                due
+            };
+            if do_refresh && !BUSY.load(Ordering::SeqCst) {
+                refresh_status();
             }
             0
         }
-        WM_DESTROY => {
-            unsafe {
-                KillTimer(hwnd, TIMER_ID);
-                PostQuitMessage(0);
-            }
+        WM_DESTROY => unsafe {
+            KillTimer(hwnd, TIMER_ID);
+            PostQuitMessage(0);
             0
-        }
+        },
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
@@ -568,54 +826,57 @@ fn relaunch_elevated() -> bool {
         Ok(p) => p,
         Err(_) => return false,
     };
+    let exe_w = wide(&exe.to_string_lossy());
     let op = wide("runas");
-    let file = wide(&exe.to_string_lossy());
     let r = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             op.as_ptr(),
-            file.as_ptr(),
+            exe_w.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            1,
+            SW_SHOWNORMAL,
         )
     };
     r > 32
 }
 
+type FnCreateEnv = unsafe extern "system" fn(
+    *const u16,
+    *const u16,
+    *mut c_void,
+    *mut c_void,
+) -> HRESULT;
+
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        dbglog(&format!("PANIC: {info}"));
+    }));
+    dbglog(&format!("main start admin={}", is_admin()));
     if !is_admin() && relaunch_elevated() {
         return;
     }
+    unsafe {
+        let hr_co = CoInitializeEx(std::ptr::null_mut(), 2); // COINIT_APARTMENTTHREADED
+        dbglog(&format!("CoInitializeEx hr={hr_co:#x}"));
+    }
     let (tx, rx) = channel::<Msg>();
     *TX.lock().unwrap() = Some(tx);
-    {
-        let mut guard = UI.lock().unwrap();
-        *guard = Some(UiState {
-            hwnd_log: std::ptr::null_mut(),
-            hwnd_status: std::ptr::null_mut(),
-            hwnd_spin: std::ptr::null_mut(),
-            buttons: Vec::new(),
-            rx,
-            busy: false,
-            child_pid: None,
-            last_status: Instant::now(),
-            tick: 0,
-        });
-    }
+    *RX.lock().unwrap() = Some(rx);
+
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("DmcNetAppWin");
         let wcx = WNDCLASSEXW {
             size: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
-            lpfn_wnd_proc: wnd_proc as usize,
+            lpfn_wnd_proc: wnd_proc as *const () as usize,
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: instance,
             h_icon: std::ptr::null_mut(),
             h_cursor: LoadCursorW(instance, 32512 as *const u16),
-            hbr_background: (COLOR_WINDOW + 1) as *mut c_void,
+            hbr_background: std::ptr::null_mut(),
             lpsz_menu_name: std::ptr::null(),
             lpsz_class_name: class_name.as_ptr(),
             h_icon_sm: std::ptr::null_mut(),
@@ -631,8 +892,8 @@ fn main() {
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             100,
             100,
-            800,
-            580,
+            860,
+            600,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
@@ -641,8 +902,38 @@ fn main() {
         if hwnd.is_null() {
             std::process::exit(1);
         }
-        ShowWindow(hwnd, 1);
+        *HWND_MAIN.lock().unwrap() = hwnd as usize;
+        ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
+
+        // Load WebView2Loader.dll beside the exe, resolve the factory.
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_default();
+        let loader_path = exe_dir.join("WebView2Loader.dll");
+        let loader_w = wide(&loader_path.to_string_lossy());
+        let loader = LoadLibraryW(loader_w.as_ptr());
+        if loader.is_null() {
+            dbglog("loader load FAILED");
+            let t = wide("WebView2Loader.dll not found next to the exe. Copy it beside dmc-netapp.exe.");
+            let c = wide("DMC Network Scripts");
+            MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), 0x10);
+            std::process::exit(1);
+        }
+        let proc_name = b"CreateCoreWebView2EnvironmentWithOptions\0";
+        let proc = GetProcAddress(loader, proc_name.as_ptr());
+        if proc.is_null() {
+            let t = wide("CreateCoreWebView2EnvironmentWithOptions not found in WebView2Loader.dll.");
+            let c = wide("DMC Network Scripts");
+            MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), 0x10);
+            std::process::exit(1);
+        }
+        let create_env: FnCreateEnv = std::mem::transmute(proc);
+        let handler = leak_handler_env();
+        let fhr = create_env(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), handler);
+        dbglog(&format!("CreateEnvironment returned hr={fhr:#x}"));
+
         let mut msg = MSG {
             hwnd: std::ptr::null_mut(),
             message: 0,
@@ -663,3 +954,143 @@ fn main() {
         }
     }
 }
+
+const HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DMC Network Scripts</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: linear-gradient(160deg, #141824 0%, #1b2132 55%, #211a2e 100%);
+    color: #d7dce8; height: 100vh; display: flex; flex-direction: column;
+    padding: 18px 20px 14px; user-select: none; overflow: hidden;
+  }
+  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 12px; }
+  header h1 { font-size: 20px; font-weight: 600; letter-spacing: .2px; }
+  header .sub { font-size: 12px; color: #8b93a7; }
+  #status {
+    background: rgba(255,255,255,.045); border: 1px solid rgba(255,255,255,.08);
+    border-radius: 12px; padding: 12px 16px; margin-bottom: 14px;
+    font-size: 13px; line-height: 1.55;
+  }
+  .row { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; overflow: hidden; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; background: #5b6478; transform: translateY(-1px); }
+  .dot.ok { background: #3ddc84; box-shadow: 0 0 8px rgba(61,220,132,.55); }
+  .dot.bad { background: #ff5c7a; box-shadow: 0 0 8px rgba(255,92,122,.45); }
+  .lbl { color: #8b93a7; width: 150px; flex: 0 0 auto; }
+  .val { color: #eef1f8; font-family: Consolas, monospace; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; }
+  #buttons { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; align-items: center; }
+  button {
+    font: inherit; font-size: 13.5px; font-weight: 600; color: #eef1f8;
+    background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.13);
+    padding: 9px 16px; border-radius: 10px; cursor: pointer;
+    transition: background .15s, transform .05s, opacity .15s;
+  }
+  button:hover:not(:disabled) { background: rgba(255,255,255,.14); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: .35; cursor: default; }
+  button.primary { background: #4f6bed; border-color: #4f6bed; }
+  button.primary:hover:not(:disabled) { background: #617cf2; }
+  button.danger { background: rgba(255,92,122,.16); border-color: rgba(255,92,122,.45); color: #ffb3c1; }
+  button.danger:hover:not(:disabled) { background: rgba(255,92,122,.28); }
+  #spinner {
+    width: 18px; height: 18px; border-radius: 50%; flex: 0 0 auto;
+    border: 2.5px solid rgba(255,255,255,.18); border-top-color: #8fb0ff;
+    animation: spin .7s linear infinite; visibility: hidden;
+  }
+  body.busy #spinner { visibility: visible; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #logwrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #log {
+    flex: 1; min-height: 0; overflow-y: auto; background: rgba(0,0,0,.38);
+    border: 1px solid rgba(255,255,255,.08); border-radius: 12px; padding: 10px 14px;
+    font-family: Consolas, monospace; font-size: 12.5px; line-height: 1.5;
+    color: #b9c2d6; white-space: pre-wrap; word-break: break-all; user-select: text;
+  }
+  #log .ok { color: #5eeaa5; }
+  #log .fail { color: #ff7d95; }
+  #log .head { color: #e8edf7; font-weight: 600; }
+  footer { margin-top: 8px; font-size: 11.5px; color: #6d7689; }
+</style>
+</head>
+<body>
+  <header><h1>DMC Network</h1><span class="sub">scripts launcher &middot; status auto-refreshes every 15s</span></header>
+
+  <div id="status">
+    <div class="row"><span class="dot" id="d-lan"></span><span class="lbl">LAN IP</span><span class="val" id="v-lan">…</span></div>
+    <div class="row"><span class="dot" id="d-wsl"></span><span class="lbl">WSL IP</span><span class="val" id="v-wsl">…</span></div>
+    <div class="row"><span class="dot" id="d-dns"></span><span class="lbl">Adapter DNS</span><span class="val" id="v-dns">…</span></div>
+    <div class="row"><span class="dot" id="d-nrpt"></span><span class="lbl">NRPT &lsquo;.&rsquo;</span><span class="val" id="v-nrpt">…</span></div>
+    <div class="row"><span class="dot" id="d-pp"></span><span class="lbl">Portproxy (LAN IP:443)</span><span class="val" id="v-pp">…</span></div>
+    <div class="row"><span class="dot" id="d-dmc"></span><span class="lbl">home.example.com</span><span class="val" id="v-dmc">…</span></div>
+  </div>
+
+  <div id="buttons">
+    <button class="primary" data-cmd="fixports">Fix Ports</button>
+    <button class="primary" data-cmd="fixdns">Fix DNS</button>
+    <button data-cmd="watcher">Run Watcher</button>
+    <button data-cmd="ddns">Update DDNS</button>
+    <button class="danger" data-cmd="revert">Revert DNS</button>
+    <button data-cmd="refresh">Refresh</button>
+    <button class="danger" data-cmd="kill">Kill</button>
+    <div id="spinner" title="running"></div>
+  </div>
+
+  <div id="logwrap"><div id="log"></div></div>
+  <footer>Buttons run the existing scripts in scripts with -NoNotify. Status is read natively (no PowerShell).</footer>
+
+<script>
+  const logEl = document.getElementById('log');
+  const buttons = document.querySelectorAll('button');
+  function send(cmd) { window.chrome.webview.postMessage(cmd); }
+  function addLog(text) {
+    const div = document.createElement('div');
+    if (text.indexOf('[OK]') >= 0 || text.indexOf('=== Done (OK') >= 0) div.className = 'ok';
+    else if (text.indexOf('[FAIL]') >= 0 || text.indexOf('FAIL') >= 0 || text.indexOf('FAILED') >= 0) div.className = 'fail';
+    else if (text.indexOf('===') >= 0) div.className = 'head';
+    div.textContent = text;
+    logEl.appendChild(div);
+    while (logEl.children.length > 600) logEl.removeChild(logEl.firstChild);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  function setDot(id, ok) {
+    const el = document.getElementById(id);
+    el.className = 'dot ' + (ok ? 'ok' : 'bad');
+  }
+  function setStatus(parts) {
+    const lan = parts[0] || '', wsl = parts[1] || '', dns = parts[2] || '',
+          nrpt = parts[3] || '', pp = parts[4] || '0', dmc = parts[5] || '';
+    const has = (list, ip) => ip !== '' && list.split(',').some(x => x.trim() === ip);
+    document.getElementById('v-lan').textContent = lan || '(none)';
+    document.getElementById('v-wsl').textContent = wsl || '(not running)';
+    document.getElementById('v-dns').textContent = dns || '(DHCP)';
+    document.getElementById('v-nrpt').textContent = nrpt || '(none)';
+    document.getElementById('v-pp').textContent = pp === '1' ? 'present' : 'MISSING';
+    document.getElementById('v-dmc').textContent = dmc || '(unresolved)';
+    setDot('d-lan', lan !== '');
+    setDot('d-wsl', wsl !== '');
+    setDot('d-dns', has(dns, wsl));
+    setDot('d-nrpt', has(nrpt, wsl));
+    setDot('d-pp', pp === '1');
+    setDot('d-dmc', dmc !== '' && dmc === lan);
+  }
+  function setBusy(b) {
+    document.body.classList.toggle('busy', b);
+    buttons.forEach(btn => { if (btn.dataset.cmd !== 'kill') btn.disabled = b; });
+  }
+  buttons.forEach(btn => btn.addEventListener('click', () => send(btn.dataset.cmd)));
+  window.chrome.webview.addEventListener('message', (e) => {
+    const msg = String(e.data);
+    if (msg.indexOf('LOG|') === 0) addLog(msg.slice(4));
+    else if (msg.indexOf('STATUS|') === 0) setStatus(msg.slice(7).split('|'));
+    else if (msg === 'BUSY|1') setBusy(true);
+    else if (msg === 'BUSY|0') setBusy(false);
+  });
+  send('ready');
+</script>
+</body>
+</html>"##;

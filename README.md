@@ -1,8 +1,10 @@
 # DMC Network Scripts
 
-Tiny single-binary Windows launcher (std-only Rust, hand-written Win32
-controls, zero crates) for the network maintenance scripts in
-`%USERPROFILE%\scripts`.
+Tiny Windows launcher (std-only Rust + OS WebView2, zero crates) for
+the network maintenance scripts in `%USERPROFILE%\scripts`.
+The front-end is one embedded HTML/CSS/JS page (komo-style dark UI:
+status dots, buttons, streaming log pane, CSS spinner) hosted in the
+system WebView2 runtime — no Electron, no Chromium download.
 
 ## Build
 
@@ -14,8 +16,11 @@ $env:PATH = "$HOME\.rustup\toolchains\stable-x86_64-pc-windows-gnu\bin;$env:PATH
 cargo build --release
 ```
 
-Output: `target\release\dmc-netapp.exe` (~1-2 MB). Copy it anywhere;
-the repo copy at the project root (`dmc-netapp.exe`) is gitignored.
+Output: `target\release\dmc-netapp.exe` (~0.5 MB). Copy it anywhere
+alongside `WebView2Loader.dll` (x64, from the NuGet package
+`Microsoft.Web.WebView2`, `build\native\x64\`) — the app loads it
+dynamically; the Win11 WebView2 runtime itself is already installed.
+The repo copies (`dmc-netapp.exe`, `WebView2Loader.dll`) are gitignored.
 
 ## Behaviour
 
