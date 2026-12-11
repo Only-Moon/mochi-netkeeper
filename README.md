@@ -39,14 +39,24 @@ The repo copies (`dmc-netapp.exe`, `WebView2Loader.dll`) are gitignored.
   managed forwards against the WSL IP, then verifies config + TCP
   reachability. `dmc-netapp.exe --fixports` runs it headless and exits
   with 0/1 (log in `%TEMP%\dmc-netapp-debug.log`).
-- The remaining buttons run the existing scripts unchanged, all with
-  `-NoNotify` (watcher always passes it to children; the watcher sends its
-  own single Gotify summary, button runs stay silent in Gotify):
-  - **Fix DNS** — `Repair-DmcPortProxy.ps1 -Mode AdGuard -NoNotify`
+- **Fix DNS is fully native** (no PowerShell): removes stale `.` NRPT
+  rules, probes AdGuard on `<wsl>:53` for up to 45 s, sets the adapter DNS
+  to the WSL IP via `netsh`, rewrites the `.` NRPT rule in the registry
+  (Name/GenericDNSServers/Comment/ConfigOptions/Version), syncs the
+  `home.example.com` and `*.example.com` AdGuard rewrites over plain HTTP
+  to `<wsl>:5080`, then flushes the cache (`DnsFlushResolverCache` +
+  `ipconfig /flushdns`). If AdGuard is down it falls back: drops the `.`
+  NRPT rules and DHCP-resets a WSL-range adapter DNS. `dmc-netapp.exe
+  --fixdns` runs it headless and exits 0/1.
+- The remaining buttons still run the existing scripts, all with
+  `-NoNotify` (no consoles: `CREATE_NO_WINDOW`; watcher always passes it
+  to children; the watcher sends its own single Gotify summary, button
+  runs stay silent in Gotify):
   - **Run Watcher** — `Update-OnNetworkChange.ps1 -Hidden -NoNotify`
   - **Update DDNS** — `Update-PorkbunDDNS.ps1 -NoNotify`
   - **Revert DNS** — `Desktop\revert-adguard-dns.ps1 -Force`
   - **Kill** — `taskkill /T /F` on the running child
-- No secrets in the app: scripts load `%USERPROFILE%\.env` themselves.
+- No secrets in the app: `%USERPROFILE%\.env` is read in-process for the
+  AdGuard rewrite calls and never logged; the scripts load it themselves.
 - Firefox keeps its own DNS cache — clearing it
   (`about:networking#dns`) is still manual, no script can reach it.

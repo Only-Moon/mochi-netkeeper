@@ -3,22 +3,21 @@
 //! network maintenance scripts in %USERPROFILE%\scripts.
 //!
 //! Format follows komo (WaitForMeKomorebi): a single embedded HTML/CSS/JS
-//! page (dark, status dots, action buttons, streaming log pane, CSS
-//! spinner) hosted in the OS WebView2 runtime — no Electron, no crates.
-//! The Rust side does status natively (GetAdaptersAddresses, registry
-//! NRPT, getaddrinfo) and spawns the existing .ps1 scripts for the
-//! actual multi-step operations (pwsh is their runtime, nothing more).
-//! No secrets in the app: scripts load %USERPROFILE%\.env themselves.
+//! page hosted in the OS WebView2 runtime — no Electron, no crates.
+//! Status and the portproxy / DNS repairs run natively in Rust (ipconfig,
+//! registry, netsh, plain HTTP to AdGuard, UDP DNS probe); only the watcher,
+//! Porkbun DDNS and revert buttons still call their .ps1 scripts.
+//! No secrets in the app: the .env file is read locally, values never logged.
 
 use std::ffi::c_void;
-use std::io::{BufRead, BufReader};
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type HWND = *mut c_void;
 type HRESULT = i32;
@@ -151,6 +150,26 @@ extern "system" {
         data_len: *mut u32,
     ) -> i32;
     fn RegCloseKey(key: *mut c_void) -> i32;
+    fn RegCreateKeyExW(
+        key: *mut c_void,
+        subkey: *const u16,
+        reserved: u32,
+        class: *const u16,
+        options: u32,
+        sam: u32,
+        security: *mut c_void,
+        result: *mut *mut c_void,
+        disposition: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        key: *mut c_void,
+        value_name: *const u16,
+        reserved: u32,
+        ty: u32,
+        data: *const u8,
+        len: u32,
+    ) -> i32;
+    fn RegDeleteKeyW(key: *mut c_void, subkey: *const u16) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -205,15 +224,15 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-// Debug trace is opt-in (DMC_NETAPP_DEBUG=1) plus always on for the
-// --fixports CLI run, so normal use never grows a log file in %TEMP%.
+// Debug trace is opt-in (DMC_NETAPP_DEBUG=1) plus always on for the headless
+// --fixports/--fixdns runs, so normal use never grows a log file in %TEMP%.
 fn dbglog(msg: &str) {
     use std::io::Write;
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
     let on = *ENABLED.get_or_init(|| {
         std::env::var_os("DMC_NETAPP_DEBUG").is_some()
-            || std::env::args().any(|a| a == "--fixports")
+            || std::env::args().any(|a| a == "--fixports" || a == "--fixdns")
     });
     if !on {
         return;
@@ -678,60 +697,80 @@ fn load_status() -> Status {
     st
 }
 
+// `ipconfig /all` prints one block per adapter. Split it into
+// (header, body) pairs so callers can find the adapter that owns an address.
+// Plain `ipconfig` omits the DNS Servers lines entirely, hence /all.
+fn ipconfig_blocks() -> Vec<(String, String)> {
+    let out = run_output("ipconfig", &["/all"]);
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut header = String::new();
+    let mut body = String::new();
+    for line in out.lines() {
+        if line.ends_with(':') && line.to_lowercase().contains("adapter") {
+            if !body.is_empty() {
+                blocks.push((std::mem::take(&mut header), std::mem::take(&mut body)));
+            }
+            header = line.to_string();
+        } else {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if !body.is_empty() {
+        blocks.push((header, body));
+    }
+    blocks
+}
+
+// "Wireless LAN adapter Wi-Fi:" -> "Wi-Fi" (the name netsh wants).
+fn alias_from_header(header: &str) -> String {
+    let at = header
+        .find(" adapter ")
+        .or_else(|| header.to_lowercase().find(" adapter "));
+    match at {
+        Some(i) => header[i + 9..].trim().trim_end_matches(':').trim().to_string(),
+        None => header.trim().trim_end_matches(':').trim().to_string(),
+    }
+}
+
+fn adapter_ips_and_dns(body: &str) -> (Vec<String>, Vec<String>) {
+    let mut ips: Vec<String> = Vec::new();
+    let mut dnss: Vec<String> = Vec::new();
+    let mut in_dns = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with("IPv4 Address") || t.starts_with("Autoconfiguration IPv4 Address") {
+            if let Some(ip) = t.split(':').nth(1) {
+                ips.push(clean_ip_token(ip));
+            }
+            in_dns = false;
+        } else if t.starts_with("DNS Servers") {
+            in_dns = true;
+            if let Some(first) = t.split(':').nth(1) {
+                let f = clean_ip_token(first);
+                if !f.is_empty() && f.parse::<IpAddr>().is_ok() {
+                    dnss.push(f);
+                }
+            }
+        } else if in_dns {
+            let tok: Vec<&str> = t.split_whitespace().collect();
+            if tok.len() == 1 && tok[0].parse::<IpAddr>().is_ok() {
+                dnss.push(clean_ip_token(tok[0]));
+            } else {
+                in_dns = false;
+            }
+        }
+    }
+    (ips, dnss)
+}
+
 fn adapter_dns_for(want_ip: &str) -> String {
     // Native ipconfig.exe parsing (no pwsh): find the adapter block that
     // carries want_ip and read its DNS Servers lines from it.
     dbglog("adapter_dns_for ipconfig start");
-    // ipconfig without /all omits the DNS Servers lines entirely.
-    let out = run_output("ipconfig", &["/all"]);
-    let mut blocks: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for line in out.lines() {
-        if line.ends_with(':') && line.to_lowercase().contains("adapter") {
-            if !cur.is_empty() {
-                blocks.push(std::mem::take(&mut cur));
-            }
-        }
-        cur.push_str(line);
-        cur.push('\n');
-    }
-    if !cur.is_empty() {
-        blocks.push(cur);
-    }
     let mut fallback = String::new();
-    for b in &blocks {
-        let mut ips: Vec<String> = Vec::new();
-        let mut dnss: Vec<String> = Vec::new();
-        let mut in_dns = false;
-        for line in b.lines() {
-            let t = line.trim();
-            if let Some(v) = t.strip_prefix("IPv4 Address") {
-                if let Some(ip) = v.split(':').nth(1) {
-                    ips.push(clean_ip_token(ip));
-                }
-                in_dns = false;
-            } else if let Some(v) = t.strip_prefix("Autoconfiguration IPv4 Address") {
-                if let Some(ip) = v.split(':').nth(1) {
-                    ips.push(clean_ip_token(ip));
-                }
-                in_dns = false;
-            } else if t.starts_with("DNS Servers") {
-                in_dns = true;
-                if let Some(first) = t.split(':').nth(1) {
-                    let f = clean_ip_token(first);
-                    if f.parse::<IpAddr>().is_ok() {
-                        dnss.push(f);
-                    }
-                }
-            } else if in_dns {
-                let tok: Vec<&str> = t.split_whitespace().collect();
-                if tok.len() == 1 && tok[0].parse::<IpAddr>().is_ok() {
-                    dnss.push(clean_ip_token(tok[0]));
-                } else {
-                    in_dns = false;
-                }
-            }
-        }
+    for (_, body) in ipconfig_blocks() {
+        let (ips, dnss) = adapter_ips_and_dns(&body);
         if ips.iter().any(|x| x == want_ip) {
             dbglog("adapter_dns_for matched adapter block");
             return dnss.join(",");
@@ -742,6 +781,32 @@ fn adapter_dns_for(want_ip: &str) -> String {
     }
     dbglog("adapter_dns_for done (fallback)");
     fallback
+}
+
+fn adapter_alias_for(want_ip: &str) -> String {
+    for (header, body) in ipconfig_blocks() {
+        let (ips, _) = adapter_ips_and_dns(&body);
+        if ips.iter().any(|x| x == want_ip) {
+            return alias_from_header(&header);
+        }
+    }
+    String::new()
+}
+
+fn adapter_dns4(want_ip: &str) -> Vec<String> {
+    adapter_dns_for(want_ip)
+        .split(',')
+        .filter(|s| s.parse::<Ipv4Addr>().is_ok())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn adapter_dns6(want_ip: &str) -> Vec<String> {
+    adapter_dns_for(want_ip)
+        .split(',')
+        .filter(|s| s.parse::<Ipv6Addr>().is_ok())
+        .map(|s| s.to_string())
+        .collect()
 }
 
 // WSL guest IPv4: `hostname -I` is quickest, but print an exploit-safe
@@ -1209,6 +1274,696 @@ fn start_native_fixports() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Native Fix DNS (AdGuard mode). Replaces the PowerShell repair script's DNS
+// half: adapter DNS via netsh, NRPT rules via the registry, AdGuard rewrites
+// over plain HTTP, a real UDP DNS probe, and a cache flush. No pwsh involved.
+// ---------------------------------------------------------------------------
+
+const NRPT_ROOT: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+const HKLM: usize = 0x8000_0002;
+const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+
+struct NrptRule {
+    guid: String,
+    servers: Vec<String>,
+}
+
+fn nrpt_dot_rules() -> Vec<NrptRule> {
+    let mut rules = Vec::new();
+    unsafe {
+        let mut key: *mut c_void = std::ptr::null_mut();
+        let path = wide(NRPT_ROOT);
+        if RegOpenKeyExW(HKLM as *mut c_void, path.as_ptr(), 0, 0x20019, &mut key) != 0 {
+            return rules;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut name_buf = vec![0u16; 512];
+            let mut name_len = name_buf.len() as u32;
+            let rc = RegEnumKeyExW(
+                key,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if rc != 0 {
+                break;
+            }
+            idx += 1;
+            let guid = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let mut sub: *mut c_void = std::ptr::null_mut();
+            let sub_w = wide(&guid);
+            if RegOpenKeyExW(key, sub_w.as_ptr(), 0, 0x20019, &mut sub) != 0 {
+                continue;
+            }
+            let ns_name = reg_string(sub, "Name");
+            let servers =
+                reg_string(sub, "GenericDNSServers").or_else(|| reg_string(sub, "NameServers"));
+            RegCloseKey(sub);
+            let is_root = matches!(ns_name.as_deref(), Some(".") | Some(""));
+            if !is_root {
+                continue;
+            }
+            if let Some(srv) = servers {
+                let list: Vec<String> = srv
+                    .split(|c| c == ';' || c == ',' || c == ' ')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                rules.push(NrptRule { guid, servers: list });
+            }
+        }
+        RegCloseKey(key);
+    }
+    rules
+}
+
+fn nrpt_delete(guid: &str) -> bool {
+    unsafe {
+        let mut key: *mut c_void = std::ptr::null_mut();
+        let path = wide(NRPT_ROOT);
+        if RegOpenKeyExW(HKLM as *mut c_void, path.as_ptr(), 0, KEY_ALL_ACCESS, &mut key) != 0 {
+            return false;
+        }
+        let sub = wide(guid);
+        let rc = RegDeleteKeyW(key, sub.as_ptr());
+        RegCloseKey(key);
+        rc == 0
+    }
+}
+
+unsafe fn reg_set_multi_sz(key: *mut c_void, name: &str, values: &[&str]) -> bool {
+    let mut data: Vec<u16> = Vec::new();
+    for v in values {
+        data.extend(v.encode_utf16());
+        data.push(0);
+    }
+    data.push(0);
+    let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
+    let n = wide(name);
+    RegSetValueExW(key, n.as_ptr(), 0, 7, bytes.as_ptr(), bytes.len() as u32) == 0
+}
+
+unsafe fn reg_set_sz(key: *mut c_void, name: &str, value: &str) -> bool {
+    let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
+    let n = wide(name);
+    RegSetValueExW(key, n.as_ptr(), 0, 1, bytes.as_ptr(), bytes.len() as u32) == 0
+}
+
+unsafe fn reg_set_dword(key: *mut c_void, name: &str, value: u32) -> bool {
+    let n = wide(name);
+    RegSetValueExW(
+        key,
+        n.as_ptr(),
+        0,
+        4,
+        &value as *const u32 as *const u8,
+        4,
+    ) == 0
+}
+
+// Writes one '.' NRPT rule pointing at `wsl` under a fresh GUID.
+fn nrpt_write(wsl: &str) -> bool {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let x = nanos ^ ((std::process::id() as u128) << 64) ^ 0x9E37_79B9_7F4A_7C15;
+    let guid = format!(
+        "{{{:08X}-{:04X}-{:04X}-{:04X}-{:012X}}}",
+        (x & 0xFFFF_FFFF) as u32,
+        ((x >> 32) & 0xFFFF) as u16,
+        (((x >> 48) & 0x0FFF) as u16) | 0x4000,
+        (((x >> 60) & 0x3FFF) as u16) | 0x8000,
+        ((x >> 76) & 0xFFFF_FFFF_FFFF) as u64
+    );
+    unsafe {
+        let mut root: *mut c_void = std::ptr::null_mut();
+        let path = wide(NRPT_ROOT);
+        let mut disp = 0u32;
+        if RegCreateKeyExW(
+            HKLM as *mut c_void,
+            path.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_ALL_ACCESS,
+            std::ptr::null_mut(),
+            &mut root,
+            &mut disp,
+        ) != 0
+        {
+            return false;
+        }
+        let mut key: *mut c_void = std::ptr::null_mut();
+        let sub = wide(&guid);
+        if RegCreateKeyExW(
+            root,
+            sub.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_ALL_ACCESS,
+            std::ptr::null_mut(),
+            &mut key,
+            &mut disp,
+        ) != 0
+        {
+            RegCloseKey(root);
+            return false;
+        }
+        let mut ok = true;
+        ok &= reg_set_multi_sz(key, "Name", &["."]);
+        ok &= reg_set_sz(key, "GenericDNSServers", wsl);
+        ok &= reg_set_sz(key, "Comment", "AdGuard (WSL)");
+        ok &= reg_set_sz(key, "DisplayName", "");
+        ok &= reg_set_sz(key, "IPSECCARestriction", "");
+        ok &= reg_set_dword(key, "ConfigOptions", 8);
+        ok &= reg_set_dword(key, "Version", 2);
+        RegCloseKey(key);
+        RegCloseKey(root);
+        dbglog(&format!("nrpt_write {} -> {} ok={}", guid, wsl, ok));
+        ok
+    }
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn dechunk(mut s: &str) -> String {
+    let mut out = String::new();
+    loop {
+        let (size_line, rest) = match s.find("\r\n") {
+            Some(i) => (&s[..i], &s[i + 2..]),
+            None => break,
+        };
+        let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        if rest.len() < size {
+            out.push_str(rest);
+            break;
+        }
+        out.push_str(&rest[..size]);
+        s = rest[size..].trim_start_matches("\r\n");
+    }
+    out
+}
+
+// Minimal plain-HTTP client: AdGuard's control API listens on
+// http://wsl:5080, so the app needs no TLS stack at all.
+fn http_request(
+    ip: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    auth: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
+    let addr: SocketAddr = format!("{ip}:{port}").parse().ok()?;
+    let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(10)));
+    let body = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {ip}:{port}\r\nAuthorization: Basic {auth}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    sock.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let split = text.find("\r\n\r\n")?;
+    let head = &text[..split];
+    let rest = &text[split + 4..];
+    let status = head.lines().next()?.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+    let chunked = head.to_lowercase().contains("transfer-encoding: chunked");
+    Some((status, if chunked { dechunk(rest) } else { rest.to_string() }))
+}
+
+fn json_field(chunk: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let at = chunk.find(&needle)?;
+    let after = &chunk[at + needle.len()..];
+    let colon = after.find(':')?;
+    let rest = after[colon + 1..].trim_start();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            'u' => {
+                                for _ in 0..4 {
+                                    chars.next();
+                                }
+                                out.push('?');
+                            }
+                            other => out.push(other),
+                        }
+                    }
+                }
+                '"' => break,
+                other => out.push(other),
+            }
+        }
+        Some(out)
+    } else {
+        let end = rest.find(|c| c == ',' || c == '}').unwrap_or(rest.len());
+        Some(rest[..end].trim().to_string())
+    }
+}
+
+// Never logs values; returns None when the credentials are absent.
+fn adguard_creds() -> Option<(String, String)> {
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        paths.push(std::path::PathBuf::from(home).join(".env"));
+    }
+    paths.push(std::path::PathBuf::from(
+        r"",
+    ));
+    let mut user: Option<String> = None;
+    let mut pass: Option<String> = None;
+    for p in paths {
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("ADGUARDHOME_USERNAME=") {
+                if user.is_none() {
+                    user = Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+                }
+            } else if let Some(v) = line.strip_prefix("ADGUARDHOME_PASSWORD=") {
+                if pass.is_none() {
+                    pass = Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+                }
+            }
+        }
+        if user.is_some() && pass.is_some() {
+            break;
+        }
+    }
+    match (user, pass) {
+        (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => Some((u, p)),
+        _ => None,
+    }
+}
+
+fn adguard_sync<F: Fn(String)>(wsl: &str, lan: &str, log: &F) -> bool {
+    let Some((user, pass)) = adguard_creds() else {
+        log("  [warn] AdGuard credentials not found; rewrites skipped".into());
+        return false;
+    };
+    let auth = base64(format!("{user}:{pass}").as_bytes());
+    let Some((status, body)) = http_request(wsl, 5080, "GET", "/control/rewrite/list", &auth, None)
+    else {
+        log("  [warn] rewrite list failed (no response from AdGuard)".into());
+        return false;
+    };
+    if status != 200 {
+        log(format!("  [warn] rewrite list failed (HTTP {status})"));
+        return false;
+    }
+    let list: Vec<(String, String)> = body
+        .split('}')
+        .filter_map(|obj| {
+            let d = json_field(obj, "domain")?;
+            let a = json_field(obj, "answer")?;
+            Some((d, a))
+        })
+        .collect();
+    let mut ok = true;
+    for domain in ["home.example.com", "*.example.com"] {
+        let mut already = false;
+        for (d, answer) in &list {
+            if d != domain {
+                continue;
+            }
+            if answer == lan {
+                log(format!("  rewrite ok {domain} -> {lan}"));
+                already = true;
+                continue;
+            }
+            let req = format!("{{\"domain\":\"{domain}\",\"answer\":\"{answer}\"}}");
+            match http_request(wsl, 5080, "POST", "/control/rewrite/delete", &auth, Some(&req)) {
+                Some((s, _)) if s == 200 => log(format!("  rewrite removed {domain} -> {answer}")),
+                _ => {
+                    ok = false;
+                    log(format!("  [warn] rewrite remove failed {domain} (was {answer})"));
+                }
+            }
+        }
+        if already {
+            continue;
+        }
+        let req = format!("{{\"domain\":\"{domain}\",\"answer\":\"{lan}\",\"enabled\":true}}");
+        match http_request(wsl, 5080, "POST", "/control/rewrite/add", &auth, Some(&req)) {
+            Some((s, _)) if s == 200 => log(format!("  rewrite set {domain} -> {lan}")),
+            Some((s, _)) => {
+                ok = false;
+                log(format!("  [warn] rewrite add failed {domain} (HTTP {s})"));
+            }
+            None => {
+                ok = false;
+                log(format!("  [warn] rewrite add failed {domain} (no response)"));
+            }
+        }
+    }
+    ok
+}
+
+// Real DNS query (example.com A) against a specific server. nslookup returns
+// exit code 0 on timeouts, so a full UDP query is the only trustworthy probe.
+fn dns_probe(server: &str) -> bool {
+    let Ok(addr) = format!("{server}:53").parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
+    if sock.connect(addr).is_err() {
+        return false;
+    }
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+    let id = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(1)
+        & 0xFFFF) as u16;
+    let mut q = Vec::new();
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+    for label in "example.com".split('.') {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&[0, 1, 0, 1]);
+    if sock.send(&q).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let Ok(n) = sock.recv(&mut buf) else {
+        return false;
+    };
+    if n < 12 || buf[0..2] != id.to_be_bytes() {
+        return false;
+    }
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    flags & 0x8000 != 0 && flags & 0x000F == 0 && u16::from_be_bytes([buf[6], buf[7]]) > 0
+}
+
+fn netsh_dns(args: Vec<String>) -> bool {
+    let mut cmd = Command::new("netsh");
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+fn set_adapter_dns4(alias: &str, server: &str) -> bool {
+    netsh_dns(vec![
+        "interface".into(),
+        "ip".into(),
+        "set".into(),
+        "dnsservers".into(),
+        format!("name={alias}"),
+        "static".into(),
+        server.into(),
+        "primary".into(),
+        "validate=no".into(),
+    ])
+}
+
+fn reset_adapter_dns4(alias: &str) -> bool {
+    netsh_dns(vec![
+        "interface".into(),
+        "ip".into(),
+        "set".into(),
+        "dnsservers".into(),
+        format!("name={alias}"),
+        "dhcp".into(),
+    ])
+}
+
+fn reset_adapter_dns6(alias: &str) -> bool {
+    netsh_dns(vec![
+        "interface".into(),
+        "ipv6".into(),
+        "set".into(),
+        "dnsservers".into(),
+        format!("name={alias}"),
+        "dhcp".into(),
+    ])
+}
+
+fn flush_dns() {
+    // Clear-DnsClientCache equivalent, then the ipconfig pass the scripts used.
+    unsafe {
+        let lib = LoadLibraryW(wide("dnsapi.dll").as_ptr());
+        if !lib.is_null() {
+            let proc = GetProcAddress(lib, b"DnsFlushResolverCache\0".as_ptr());
+            if !proc.is_null() {
+                let flush: unsafe extern "system" fn() -> i32 = std::mem::transmute(proc);
+                let _ = flush();
+            }
+        }
+    }
+    run_output("ipconfig", &["/flushdns"]);
+}
+
+fn is_wsl_range(addr: &str) -> bool {
+    match addr.parse::<Ipv4Addr>() {
+        Ok(v4) => {
+            let o = v4.octets();
+            o[0] == 172 && (16..=31).contains(&o[1])
+        }
+        Err(_) => false,
+    }
+}
+
+fn native_fix_dns<F: Fn(String)>(log: F) -> i32 {
+    let lan = primary_lan_ip();
+    let wsl = wsl_ip();
+    if lan.is_empty() || wsl.is_empty() {
+        log(format!(
+            "[FAIL] cannot resolve addresses (lan='{lan}' wsl='{wsl}')"
+        ));
+        return 1;
+    }
+    let alias = adapter_alias_for(&lan);
+    if alias.is_empty() {
+        log(format!("[FAIL] no network adapter found for {lan}"));
+        return 1;
+    }
+    log(format!("adapter '{alias}'  host {lan}  wsl {wsl}"));
+
+    let mut changed = false;
+
+    // 1. Drop stale '.' NRPT rules before probing, so the probe cannot be
+    //    redirected at a dead server. A correct rule is left alone.
+    for r in nrpt_dot_rules() {
+        let current = r.servers.len() == 1 && r.servers[0] == wsl;
+        if current {
+            continue;
+        }
+        log(format!(
+            "  removed stale NRPT {} -> {}",
+            r.guid,
+            r.servers.join(",")
+        ));
+        if nrpt_delete(&r.guid) {
+            changed = true;
+        }
+    }
+
+    // 2. Wait for AdGuard DNS inside WSL.
+    log("waiting up to 45s for AdGuard DNS at wsl:53 ...".into());
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut ready = false;
+    loop {
+        if dns_probe(&wsl) {
+            ready = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    let dns_ok;
+    let mut rewrites_ok = true;
+
+    if ready {
+        log("  AdGuard answered example.com".into());
+
+        // Adapter DNS: exactly the WSL IP. No public fallback, otherwise
+        // Windows can bypass AdGuard entirely.
+        let before = adapter_dns4(&lan);
+        if before.len() == 1 && before[0] == wsl {
+            log(format!("  adapter DNS already {wsl}"));
+        } else {
+            log(format!(
+                "  setting adapter DNS to {wsl} (was {})",
+                before.join(",")
+            ));
+            if set_adapter_dns4(&alias, &wsl) {
+                changed = true;
+            }
+        }
+        let after = adapter_dns4(&lan);
+        let adapter_ok = after.len() == 1 && after[0] == wsl;
+        if adapter_ok {
+            log(format!("  adapter DNS ok -> {wsl}"));
+        } else {
+            log(format!("  [FAIL] adapter DNS is {}", after.join(",")));
+        }
+
+        // NRPT: exactly one '.' rule pointed at the WSL IP.
+        let rules = nrpt_dot_rules();
+        let already = rules.len() == 1 && rules[0].servers.len() == 1 && rules[0].servers[0] == wsl;
+        if already {
+            log(format!("  NRPT already 1 rule -> {wsl}"));
+        } else {
+            log(format!("  replacing {} '.' NRPT rule(s)", rules.len()));
+            for r in &rules {
+                if nrpt_delete(&r.guid) {
+                    changed = true;
+                }
+            }
+            if nrpt_write(&wsl) {
+                changed = true;
+            }
+        }
+        let rules = nrpt_dot_rules();
+        let nrpt_ok = rules.len() == 1 && rules[0].servers.len() == 1 && rules[0].servers[0] == wsl;
+        if nrpt_ok {
+            log(format!("  NRPT ok -> {wsl}"));
+        } else {
+            let shown = rules
+                .iter()
+                .map(|r| r.servers.join(","))
+                .collect::<Vec<_>>()
+                .join("; ");
+            log(format!("  [FAIL] NRPT is '{shown}'"));
+        }
+
+        dns_ok = adapter_ok && nrpt_ok;
+
+        // Point *.example.com at the current LAN IP inside AdGuard itself,
+        // so LAN devices that use AdGuard resolve local names here.
+        if dns_ok {
+            log("  syncing AdGuard rewrites ...".into());
+            rewrites_ok = adguard_sync(&wsl, &lan, &log);
+        }
+    } else {
+        // AdGuard never answered: never point DNS at it, and drop stale rules
+        // so the machine falls back to ISP/DHCP DNS instead of breaking.
+        log("  [warn] AdGuard did not answer within 45s".into());
+        let rules = nrpt_dot_rules();
+        if !rules.is_empty() {
+            log(format!(
+                "  removing {} stale '.' NRPT rule(s) so DNS can fall back",
+                rules.len()
+            ));
+            for r in &rules {
+                if nrpt_delete(&r.guid) {
+                    changed = true;
+                }
+            }
+        }
+        let before = adapter_dns4(&lan);
+        if before.iter().any(|s| is_wsl_range(s)) {
+            log("  resetting adapter DNS to DHCP (stale WSL DNS)".into());
+            if reset_adapter_dns4(&alias) {
+                changed = true;
+            }
+        }
+        dns_ok = false;
+    }
+
+    // Pick up the new DNS/NRPT settings immediately.
+    if changed {
+        log("  flushing DNS cache ...".into());
+        flush_dns();
+    }
+
+    // IPv6 DNS stays on DHCP; the NRPT '.' rule covers name resolution while
+    // AdGuard is active, and ISP IPv6 DNS keeps the box online when it is not.
+    let dns6 = adapter_dns6(&lan);
+    if !dns6.iter().any(|s| s == "::1") {
+        reset_adapter_dns6(&alias);
+        log("  IPv6 DNS reset to DHCP".into());
+    } else {
+        log("  IPv6 DNS left unchanged (::1 present)".into());
+    }
+
+    if dns_ok && rewrites_ok {
+        log("[OK] DNS and NRPT point at AdGuard; rewrites are in place".into());
+        0
+    } else if !dns_ok {
+        log("[FAIL] DNS/NRPT not applied (AdGuard unavailable or adapter mismatch)".into());
+        1
+    } else {
+        log("[FAIL] AdGuard rewrites could not be fully updated".into());
+        1
+    }
+}
+
+fn start_native_fixdns() {
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
+    post_to_js("BUSY|1");
+    std::thread::spawn(move || {
+        let t = tx.clone();
+        let code = native_fix_dns(move |line| {
+            let _ = t.send(Msg::Log(line));
+        });
+        let _ = tx.send(Msg::Done(code));
+    });
+}
+
 fn handle_js_command(cmd: &str) {
     let cmd = cmd.trim().trim_matches('"');
     let dir = scripts_dir();
@@ -1228,11 +1983,7 @@ fn handle_js_command(cmd: &str) {
     }
     match cmd {
         "fixports" => start_native_fixports(),
-        "fixdns" => start_action(Action {
-            label: "Fix DNS",
-            script: dir.join("Repair-DmcPortProxy.ps1"),
-            args: &["-Mode", "AdGuard", "-NoNotify"],
-        }),
+        "fixdns" => start_native_fixdns(),
         "watcher" => start_action(Action {
             label: "Run Watcher",
             script: dir.join("Update-OnNetworkChange.ps1"),
@@ -1393,9 +2144,13 @@ fn main() {
         dbglog(&format!("PANIC: {info}"));
     }));
     dbglog(&format!("main start admin={}", is_admin()));
-    // Headless mode for verification: run the native portproxy repair and exit.
+    // Headless modes for verification: run the native operation and exit.
     if std::env::args().any(|a| a == "--fixports") {
         let code = native_fix_ports(|line| dbglog(&format!("CLI {line}")));
+        std::process::exit(code);
+    }
+    if std::env::args().any(|a| a == "--fixdns") {
+        let code = native_fix_dns(|line| dbglog(&format!("CLI {line}")));
         std::process::exit(code);
     }
     // Normal launch is elevated: fixing portproxy/DNS needs admin. Set
