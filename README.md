@@ -71,6 +71,14 @@ The repo copies (`dmc-netapp.exe`, `WebView2Loader.dll`) are gitignored.
   `Update-OnNetworkChange.ps1`; the app's button uses the native path.
 - **Kill** — `taskkill /T /F` on a running child (kept for compatibility;
   native actions run in-process, so there is usually nothing to kill).
+- **Every click gives feedback.** All five actions go through one runner:
+  it prints `=== <action> ===` immediately, streams progress lines, and
+  always ends with `=== Done (OK|FAIL, exit N) ===`. A second click while
+  busy logs a warning instead of being ignored silently, a crashed worker
+  is caught (`catch_unwind`) and reported, and a watchdog unlocks the
+  controls after 240 s without a result. External tools (`wsl.exe`,
+  `netsh`, `ipconfig`, `nslookup`) run with a 20 s timeout, so a wedged
+  helper can no longer freeze an action with an empty activity pane.
 - No secrets in the app: `%USERPROFILE%\.env` is read in-process for the
   AdGuard, Porkbun and Gotify calls and never logged; values are only sent
   to their own endpoints.

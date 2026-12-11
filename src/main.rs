@@ -4,9 +4,8 @@
 //!
 //! Format follows komo (WaitForMeKomorebi): a single embedded HTML/CSS/JS
 //! page hosted in the OS WebView2 runtime — no Electron, no crates.
-//! Status and the portproxy / DNS repairs run natively in Rust (ipconfig,
-//! registry, netsh, plain HTTP to AdGuard, UDP DNS probe); only the watcher,
-//! Porkbun DDNS and revert buttons still call their .ps1 scripts.
+//! Every action runs natively in Rust (ipconfig, registry, netsh, plain HTTP
+//! to AdGuard/Porkbun/Gotify, UDP DNS probe); no PowerShell is spawned.
 //! No secrets in the app: the .env file is read locally, values never logged.
 
 use std::ffi::c_void;
@@ -621,17 +620,33 @@ struct Status {
 
 static TX: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
+static BUSY_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 static CHILD_PID: Mutex<Option<u32>> = Mutex::new(None);
 
+// External tools (wsl.exe in particular) can wedge and never exit. Run each
+// one on a helper thread with a hard deadline so a stuck tool can never freeze
+// an action silently and leave the UI in "running" forever.
 fn run_output(program: &str, args: &[&str]) -> String {
-    match Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        Ok(o) => decode_console_bytes(&o.stdout),
-        Err(_) => String::new(),
+    let program = program.to_string();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let (tx, rx) = channel::<String>();
+    let name = program.clone();
+    std::thread::spawn(move || {
+        let out = Command::new(&program)
+            .args(&args)
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| decode_console_bytes(&o.stdout))
+            .unwrap_or_default();
+        let _ = tx.send(out);
+    });
+    match rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(out) => out,
+        Err(_) => {
+            dbglog(&format!("run_output timeout: {name}"));
+            String::new()
+        }
     }
 }
 
@@ -1181,18 +1196,9 @@ fn native_fix_ports<F: Fn(String)>(log: F) -> i32 {
 }
 
 fn start_native_fixports() {
-    if BUSY.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
-    post_to_js("BUSY|1");
-    std::thread::spawn(move || {
-        let t = tx.clone();
-        let code = native_fix_ports(move |line| {
-            let _ = t.send(Msg::Log(line));
-        });
-        let _ = tx.send(Msg::Done(code));
-    });
+    run_action("Fix Ports", "port repair", Box::new(|log| {
+        native_fix_ports(|line| log(line))
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -2103,19 +2109,10 @@ fn native_ddns<F: Fn(String)>(log: F, notify: bool) -> i32 {
 }
 
 fn start_native_ddns() {
-    if BUSY.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
-    post_to_js("BUSY|1");
-    std::thread::spawn(move || {
-        let t = tx.clone();
-        // Button runs stay silent in Gotify (same as -NoNotify in the script).
-        let code = native_ddns(move |line| {
-            let _ = t.send(Msg::Log(line));
-        }, false);
-        let _ = tx.send(Msg::Done(code));
-    });
+    // Button runs stay silent in Gotify (same as -NoNotify in the script).
+    run_action("Update DDNS", "DDNS update", Box::new(|log| {
+        native_ddns(|line| log(line), false)
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -2152,6 +2149,7 @@ fn native_watcher<F: Fn(String)>(log: F, notify: bool) -> i32 {
         1
     };
 
+    log("checking LAN and WSL addresses ...".into());
     let lan = primary_lan_ip();
     if !usable_ipv4(&lan) {
         return fail("Detect LAN IP", "no usable IPv4 on a physical adapter");
@@ -2234,20 +2232,11 @@ fn native_watcher<F: Fn(String)>(log: F, notify: bool) -> i32 {
 }
 
 fn start_native_watcher() {
-    if BUSY.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
-    post_to_js("BUSY|1");
-    std::thread::spawn(move || {
-        let t = tx.clone();
-        // Button runs stay silent in Gotify; the scheduled watcher script owns
-        // its own summary and keeps using the .ps1 until the task is switched.
-        let code = native_watcher(move |line| {
-            let _ = t.send(Msg::Log(line));
-        }, false);
-        let _ = tx.send(Msg::Done(code));
-    });
+    // Button runs stay silent in Gotify; the scheduled watcher script owns its
+    // own summary and keeps using the .ps1 until the task is switched.
+    run_action("Run Watcher", "network watcher", Box::new(|log| {
+        native_watcher(|line| log(line), false)
+    }));
 }
 
 // Real DNS query (example.com A) against a specific server. nslookup returns
@@ -2532,18 +2521,9 @@ fn native_fix_dns<F: Fn(String)>(log: F) -> i32 {
 }
 
 fn start_native_fixdns() {
-    if BUSY.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
-    post_to_js("BUSY|1");
-    std::thread::spawn(move || {
-        let t = tx.clone();
-        let code = native_fix_dns(move |line| {
-            let _ = t.send(Msg::Log(line));
-        });
-        let _ = tx.send(Msg::Done(code));
-    });
+    run_action("Fix DNS", "DNS repair", Box::new(|log| {
+        native_fix_dns(|line| log(line))
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -2759,17 +2739,78 @@ fn native_revert_dns<F: Fn(String)>(log: F) -> i32 {
 }
 
 fn start_native_revertdns() {
-    if BUSY.swap(true, Ordering::SeqCst) {
-        return;
+    run_action("Revert DNS", "DNS revert", Box::new(|log| {
+        native_revert_dns(|line| log(line))
+    }));
+}
+
+fn panic_text(e: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = e.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = e.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
     }
+}
+
+// Claims the single action slot and echoes a header into the activity pane, so
+// a click always produces visible feedback. Refusing because another action is
+// running is logged too - never a silent return.
+fn begin_action(label: &str) -> Option<Sender<Msg>> {
+    if BUSY.swap(true, Ordering::SeqCst) {
+        let waited = BUSY_SINCE
+            .lock()
+            .unwrap()
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        if let Some(tx) = TX.lock().unwrap().as_ref() {
+            let _ = tx.send(Msg::Log(format!(
+                "[WARN] {label} ignored - another action is still running ({waited}s). \
+                 Wait for it to finish, or close and reopen the app if it looks stuck."
+            )));
+        }
+        return None;
+    }
+    *BUSY_SINCE.lock().unwrap() = Some(Instant::now());
     let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
     post_to_js("BUSY|1");
+    let _ = tx.send(Msg::Log(format!("=== {label} ===")));
+    Some(tx)
+}
+
+// Runs one native action on a worker thread. A panic becomes a visible [FAIL]
+// line and still sends Msg::Done, so BUSY can never latch on.
+fn run_action(
+    label: &str,
+    what: &str,
+    work: Box<dyn FnOnce(&dyn Fn(String)) -> i32 + Send>,
+) {
+    let tx = match begin_action(label) {
+        Some(t) => t,
+        None => return,
+    };
+    let label = label.to_string();
+    let what = what.to_string();
     std::thread::spawn(move || {
+        dbglog(&format!("action started: {label}"));
         let t = tx.clone();
-        let code = native_revert_dns(move |line| {
+        let log = move |line: String| {
             let _ = t.send(Msg::Log(line));
-        });
-        let _ = tx.send(Msg::Done(code));
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&log)));
+        match result {
+            Ok(code) => {
+                dbglog(&format!("action done: {label} exit={code}"));
+                let _ = tx.send(Msg::Done(code));
+            }
+            Err(e) => {
+                let msg = format!("[FAIL] {what} crashed: {}", panic_text(e));
+                dbglog(&msg);
+                let _ = tx.send(Msg::Log(msg));
+                let _ = tx.send(Msg::Done(1));
+            }
+        }
     });
 }
 
@@ -2838,6 +2879,7 @@ fn drain_channel() {
             Msg::Log(line) => post_to_js(&format!("LOG|{line}")),
             Msg::Done(code) => {
                 BUSY.store(false, Ordering::SeqCst);
+                *BUSY_SINCE.lock().unwrap() = None;
                 *CHILD_PID.lock().unwrap() = None;
                 post_to_js("BUSY|0");
                 let word = if code == 0 { "OK" } else { "FAIL" };
@@ -2878,6 +2920,24 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize
         }
         WM_TIMER => {
             drain_channel();
+            // Watchdog: if an action never reports back (dead external tool,
+            // lost message), unlock the UI instead of staying "running" forever.
+            let stuck_for = {
+                let mut since = BUSY_SINCE.lock().unwrap();
+                match *since {
+                    Some(t) if BUSY.load(Ordering::SeqCst) && t.elapsed().as_secs() >= 240 => {
+                        *since = None;
+                        Some(t.elapsed().as_secs())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(secs) = stuck_for {
+                BUSY.store(false, Ordering::SeqCst);
+                post_to_js("LOG|[WARN] previous action gave no result after 240s; controls unlocked. Check the lines above.");
+                post_to_js("BUSY|0");
+                dbglog(&format!("busy watchdog fired after {secs}s"));
+            }
             let do_refresh = {
                 let mut last = LAST_REFRESH.lock().unwrap();
                 let due = match *last {
