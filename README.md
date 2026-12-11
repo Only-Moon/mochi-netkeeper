@@ -48,13 +48,19 @@ The repo copies (`dmc-netapp.exe`, `WebView2Loader.dll`) are gitignored.
   `ipconfig /flushdns`). If AdGuard is down it falls back: drops the `.`
   NRPT rules and DHCP-resets a WSL-range adapter DNS. `dmc-netapp.exe
   --fixdns` runs it headless and exits 0/1.
+- **Revert DNS is fully native** (no PowerShell): finds every adapter whose
+  IPv4 DNS is an AdGuard IP (current WSL/LAN plus the historical pair),
+  resets those adapters to DHCP, strips AdGuard IPs out of the `.` NRPT
+  rule (falling back to `1.1.1.1` when nothing is left), and flushes the
+  cache. If no adapter matches, it resets physical adapters only
+  (`netsh interface show interface` type `Dedicated`). `dmc-netapp.exe
+  --revertdns` runs it headless and exits 0/1.
 - The remaining buttons still run the existing scripts, all with
   `-NoNotify` (no consoles: `CREATE_NO_WINDOW`; watcher always passes it
   to children; the watcher sends its own single Gotify summary, button
   runs stay silent in Gotify):
   - **Run Watcher** — `Update-OnNetworkChange.ps1 -Hidden -NoNotify`
   - **Update DDNS** — `Update-PorkbunDDNS.ps1 -NoNotify`
-  - **Revert DNS** — `Desktop\revert-adguard-dns.ps1 -Force`
   - **Kill** — `taskkill /T /F` on the running child
 - No secrets in the app: `%USERPROFILE%\.env` is read in-process for the
   AdGuard rewrite calls and never logged; the scripts load it themselves.

@@ -232,7 +232,7 @@ fn dbglog(msg: &str) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     let on = *ENABLED.get_or_init(|| {
         std::env::var_os("DMC_NETAPP_DEBUG").is_some()
-            || std::env::args().any(|a| a == "--fixports" || a == "--fixdns")
+            || std::env::args().any(|a| a == "--fixports" || a == "--fixdns" || a == "--revertdns")
     });
     if !on {
         return;
@@ -946,14 +946,6 @@ fn scripts_dir() -> std::path::PathBuf {
         .unwrap_or_default()
         .join("scripts")
         .join("scripts")
-}
-
-fn desktop_revert() -> std::path::PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default()
-        .join("Desktop")
-        .join("revert-adguard-dns.ps1")
 }
 
 struct Action {
@@ -1964,6 +1956,233 @@ fn start_native_fixdns() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Native "Revert DNS" (emergency): DHCP-reset every adapter that points at an
+// AdGuard IP, strip those IPs out of the '.' NRPT rule, flush the cache.
+// No pwsh involved.
+// ---------------------------------------------------------------------------
+
+// (alias, IPv4 DNS servers) for every adapter that has at least one.
+fn adapters_with_dns4() -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for (header, body) in ipconfig_blocks() {
+        let alias = alias_from_header(&header);
+        if alias.is_empty() {
+            continue;
+        }
+        let (_, dns) = adapter_ips_and_dns(&body);
+        let v4: Vec<String> = dns
+            .into_iter()
+            .filter(|s| s.parse::<Ipv4Addr>().is_ok())
+            .collect();
+        if !v4.is_empty() {
+            out.push((alias, v4));
+        }
+    }
+    out
+}
+
+fn adapter_dns4_by_alias(alias: &str) -> Vec<String> {
+    for (a, dns) in adapters_with_dns4() {
+        if a.eq_ignore_ascii_case(alias) {
+            return dns;
+        }
+    }
+    Vec::new()
+}
+
+// Physical adapters only (netsh reports them as type "Dedicated"; virtual
+// switches, WSL and Tailscale report "Internal"/"Loopback").
+fn physical_adapters() -> Vec<String> {
+    let out = run_output("netsh", &["interface", "show", "interface"]);
+    let mut names = Vec::new();
+    for line in out.lines() {
+        let t = line.trim();
+        if t.is_empty() || !t.starts_with("Enabled") && !t.starts_with("Disabled") {
+            continue;
+        }
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let kind = parts[2];
+        if !kind.eq_ignore_ascii_case("Dedicated") {
+            continue;
+        }
+        // Everything after the three state columns is the interface name,
+        // which can contain spaces ("vEthernet (WSL)").
+        let name = parts[3..].join(" ");
+        names.push(name);
+    }
+    names
+}
+
+// Rewrites the server list of an existing '.' NRPT rule in place.
+fn nrpt_set_servers(guid: &str, servers: &[String]) -> bool {
+    unsafe {
+        let mut root: *mut c_void = std::ptr::null_mut();
+        let path = wide(NRPT_ROOT);
+        if RegOpenKeyExW(HKLM as *mut c_void, path.as_ptr(), 0, KEY_ALL_ACCESS, &mut root) != 0 {
+            return false;
+        }
+        let mut key: *mut c_void = std::ptr::null_mut();
+        let sub = wide(guid);
+        if RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_ALL_ACCESS, &mut key) != 0 {
+            RegCloseKey(root);
+            return false;
+        }
+        let joined = servers.join(";");
+        let ok = reg_set_sz(key, "GenericDNSServers", &joined);
+        RegCloseKey(key);
+        RegCloseKey(root);
+        dbglog(&format!("nrpt_set_servers {} -> {} ok={}", guid, joined, ok));
+        ok
+    }
+}
+
+fn native_revert_dns<F: Fn(String)>(log: F) -> i32 {
+    let lan = primary_lan_ip();
+    let wsl = wsl_ip();
+
+    // Current AdGuard endpoints plus the historical pair the script hardcodes,
+    // so an adapter left over from an older LAN/WSL IP is still reverted.
+    let mut adguard: Vec<String> = Vec::new();
+    for ip in [
+        wsl.as_str(),
+        lan.as_str(),
+        "<wsl-ip>",
+        "<lan-ip>",
+    ] {
+        if !ip.is_empty() && !adguard.iter().any(|x| x == ip) {
+            adguard.push(ip.to_string());
+        }
+    }
+
+    let all = adapters_with_dns4();
+    log(format!(
+        "looking for adapters on {} ...",
+        adguard.join(", ")
+    ));
+
+    let mut targets: Vec<String> = all
+        .iter()
+        .filter(|(_, dns)| dns.iter().any(|s| adguard.contains(s)))
+        .map(|(alias, _)| alias.clone())
+        .collect();
+
+    if targets.is_empty() {
+        let physical = physical_adapters();
+        log("no adapter is pointing at AdGuard".into());
+        if !physical.is_empty() {
+            log(format!(
+                "  falling back to every physical adapter ({})",
+                physical.join(", ")
+            ));
+        }
+        targets = all
+            .iter()
+            .filter(|(alias, _)| physical.iter().any(|p| p.eq_ignore_ascii_case(alias)))
+            .map(|(alias, _)| alias.clone())
+            .collect();
+    }
+
+    let mut nrpt_touched = false;
+    let rules = nrpt_dot_rules();
+    let nrpt_needs_fix = rules
+        .iter()
+        .any(|r| r.servers.iter().any(|s| adguard.contains(s)));
+
+    if targets.is_empty() && !nrpt_needs_fix {
+        log("[OK] nothing to revert - no adapter or NRPT rule uses AdGuard DNS".into());
+        return 0;
+    }
+
+    let mut ok = true;
+    for alias in &targets {
+        let was = adapter_dns4_by_alias(alias);
+        if reset_adapter_dns4(alias) {
+            log(format!("  '{alias}': DHCP (was {})", was.join(",")));
+        } else {
+            log(format!("  [FAIL] '{alias}': could not reset DNS"));
+            ok = false;
+            continue;
+        }
+        let now = adapter_dns4_by_alias(alias);
+        if now.iter().any(|s| adguard.contains(s)) {
+            log(format!("  [FAIL] '{alias}' still uses {}", now.join(",")));
+            ok = false;
+        }
+    }
+
+    // The '.' rule can be the only thing pointing at AdGuard, so it is not
+    // enough to fix the adapters.
+    for r in &rules {
+        let remaining: Vec<String> = r
+            .servers
+            .iter()
+            .filter(|s| !adguard.contains(s))
+            .cloned()
+            .collect();
+        if remaining.len() == r.servers.len() {
+            continue;
+        }
+        let next = if remaining.is_empty() {
+            vec!["1.1.1.1".to_string()]
+        } else {
+            remaining
+        };
+        if nrpt_set_servers(&r.guid, &next) {
+            nrpt_touched = true;
+            log(format!("  NRPT '.': {} -> {}", r.servers.join(","), next.join(",")));
+        } else {
+            log(format!("  [FAIL] NRPT '.': could not update {}", r.guid));
+            ok = false;
+        }
+    }
+    if !nrpt_touched && !nrpt_needs_fix {
+        log("  NRPT '.': already free of AdGuard IPs".into());
+    }
+
+    log("  flushing DNS cache ...".into());
+    flush_dns();
+
+    let after = adapters_with_dns4()
+        .into_iter()
+        .map(|(a, d)| format!("{a}={}", d.join(",")))
+        .collect::<Vec<_>>()
+        .join("  ");
+    log(format!("  adapters now: {after}"));
+    let nrpt_after = nrpt_dot_rules()
+        .iter()
+        .map(|r| r.servers.join(","))
+        .collect::<Vec<_>>()
+        .join("; ");
+    log(format!("  NRPT '.' now: {nrpt_after}"));
+
+    if ok {
+        log("[OK] this PC no longer uses AdGuard for DNS".into());
+        0
+    } else {
+        log("[FAIL] revert incomplete - see the lines above".into());
+        1
+    }
+}
+
+fn start_native_revertdns() {
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
+    post_to_js("BUSY|1");
+    std::thread::spawn(move || {
+        let t = tx.clone();
+        let code = native_revert_dns(move |line| {
+            let _ = t.send(Msg::Log(line));
+        });
+        let _ = tx.send(Msg::Done(code));
+    });
+}
+
 fn handle_js_command(cmd: &str) {
     let cmd = cmd.trim().trim_matches('"');
     let dir = scripts_dir();
@@ -1994,11 +2213,7 @@ fn handle_js_command(cmd: &str) {
             script: dir.join("Update-PorkbunDDNS.ps1"),
             args: &["-NoNotify"],
         }),
-        "revert" => start_action(Action {
-            label: "Revert DNS",
-            script: desktop_revert(),
-            args: &["-Force"],
-        }),
+        "revert" => start_native_revertdns(),
         "refresh" | "ready" => refresh_status(),
         "kill" => kill_child(),
         // Frameless shell controls (komo-style text buttons).
@@ -2151,6 +2366,10 @@ fn main() {
     }
     if std::env::args().any(|a| a == "--fixdns") {
         let code = native_fix_dns(|line| dbglog(&format!("CLI {line}")));
+        std::process::exit(code);
+    }
+    if std::env::args().any(|a| a == "--revertdns") {
+        let code = native_revert_dns(|line| dbglog(&format!("CLI {line}")));
         std::process::exit(code);
     }
     // Normal launch is elevated: fixing portproxy/DNS needs admin. Set
