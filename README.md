@@ -55,14 +55,24 @@ The repo copies (`dmc-netapp.exe`, `WebView2Loader.dll`) are gitignored.
   cache. If no adapter matches, it resets physical adapters only
   (`netsh interface show interface` type `Dedicated`). `dmc-netapp.exe
   --revertdns` runs it headless and exits 0/1.
-- The remaining buttons still run the existing scripts, all with
-  `-NoNotify` (no consoles: `CREATE_NO_WINDOW`; watcher always passes it
-  to children; the watcher sends its own single Gotify summary, button
-  runs stay silent in Gotify):
-  - **Run Watcher** — `Update-OnNetworkChange.ps1 -Hidden -NoNotify`
-  - **Update DDNS** — `Update-PorkbunDDNS.ps1 -NoNotify`
-  - **Kill** — `taskkill /T /F` on the running child
+- **Update DDNS is fully native** (no PowerShell): a WinHTTP client posts
+  JSON to the Porkbun v3 API (3 attempts, only network/429/5xx retried),
+  reads the `home.example.com` CNAME, points it at `<lan>.nip.io`, fixes
+  any A record still holding the old IP, and flushes the cache.
+  `dmc-netapp.exe --ddns` runs it headless and exits 0/1. Button runs stay
+  silent in Gotify.
+- **Run Watcher is fully native** (no PowerShell): detects LAN + WSL IPs,
+  compares them with `scripts\state.txt`, and only on a
+  change runs portproxy repair, conditional AdGuard rewrite sync (only
+  when DNS points at the WSL IP), then DDNS, flushes, and saves the state
+  pair. The state file is written only after every step succeeds, so a
+  failed run retries on the next network event. `dmc-netapp.exe --watcher`
+  runs it headless and exits 0/1. The scheduled task still calls
+  `Update-OnNetworkChange.ps1`; the app's button uses the native path.
+- **Kill** — `taskkill /T /F` on a running child (kept for compatibility;
+  native actions run in-process, so there is usually nothing to kill).
 - No secrets in the app: `%USERPROFILE%\.env` is read in-process for the
-  AdGuard rewrite calls and never logged; the scripts load it themselves.
+  AdGuard, Porkbun and Gotify calls and never logged; values are only sent
+  to their own endpoints.
 - Firefox keeps its own DNS cache — clearing it
   (`about:networking#dns`) is still manual, no script can reach it.

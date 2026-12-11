@@ -10,7 +10,7 @@
 //! No secrets in the app: the .env file is read locally, values never logged.
 
 use std::ffi::c_void;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -232,7 +232,7 @@ fn dbglog(msg: &str) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     let on = *ENABLED.get_or_init(|| {
         std::env::var_os("DMC_NETAPP_DEBUG").is_some()
-            || std::env::args().any(|a| a == "--fixports" || a == "--fixdns" || a == "--revertdns")
+            || std::env::args().any(|a| a == "--fixports" || a == "--fixdns" || a == "--revertdns" || a == "--ddns" || a == "--watcher")
     });
     if !on {
         return;
@@ -948,77 +948,6 @@ fn scripts_dir() -> std::path::PathBuf {
         .join("scripts")
 }
 
-struct Action {
-    label: &'static str,
-    script: std::path::PathBuf,
-    args: &'static [&'static str],
-}
-
-fn spawn_child(tx: Sender<Msg>, action: Action) {
-    let mut cmd = Command::new("pwsh");
-    cmd.arg("-NoProfile")
-        .arg("-ExecutionPolicy")
-        .arg("Bypass")
-        .arg("-File")
-        .arg(&action.script)
-        .args(action.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-    match cmd.spawn() {
-        Ok(mut child) => {
-            let pid = child.id();
-            *CHILD_PID.lock().unwrap() = Some(pid);
-            let _ = tx.send(Msg::Log(format!("=== {} ({}) ===", action.label, pid)));
-            let mut threads = Vec::new();
-            if let Some(out) = child.stdout.take() {
-                let t = tx.clone();
-                threads.push(std::thread::spawn(move || {
-                    for line in BufReader::new(out).lines() {
-                        if let Ok(l) = line {
-                            let _ = t.send(Msg::Log(l));
-                        }
-                    }
-                }));
-            }
-            if let Some(err) = child.stderr.take() {
-                let t = tx.clone();
-                threads.push(std::thread::spawn(move || {
-                    for line in BufReader::new(err).lines() {
-                        if let Ok(l) = line {
-                            let _ = t.send(Msg::Log(format!("[stderr] {l}")));
-                        }
-                    }
-                }));
-            }
-            std::thread::spawn(move || {
-                for th in threads {
-                    let _ = th.join();
-                }
-                let code = match child.wait() {
-                    Ok(s) => s.code().unwrap_or(-1),
-                    Err(_) => -1,
-                };
-                let _ = tx.send(Msg::Done(code));
-            });
-        }
-        Err(e) => {
-            let _ = tx.send(Msg::Log(format!("=== {} FAILED to start: {e} ===", action.label)));
-            let _ = tx.send(Msg::Done(-1));
-        }
-    }
-}
-
-fn start_action(action: Action) {
-    if BUSY.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
-    post_to_js("BUSY|1");
-    post_to_js(&format!("LOG|=== {} ===\n", action.label));
-    std::thread::spawn(move || spawn_child(tx, action));
-}
 
 fn refresh_status() {
     let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
@@ -1660,6 +1589,667 @@ fn adguard_sync<F: Fn(String)>(wsl: &str, lan: &str, log: &F) -> bool {
     ok
 }
 
+// ---------------------------------------------------------------------------
+// Native DDNS (Porkbun) over WinHTTP: HTTPS + JSON without a TLS crate.
+// Mirrors Update-PorkbunDDNS.ps1: home.example.com is a CNAME to
+// <lan-ip>.nip.io, and any A record still holding the old IP is updated too.
+// Secrets come from the process env or %USERPROFILE%\.env; never logged.
+// ---------------------------------------------------------------------------
+
+const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+#[link(name = "winhttp")]
+extern "system" {
+    fn WinHttpOpen(
+        agent: *const u16,
+        access_type: u32,
+        proxy: *const u16,
+        bypass: *const u16,
+        flags: u32,
+    ) -> *mut c_void;
+    fn WinHttpConnect(
+        session: *mut c_void,
+        host: *const u16,
+        port: u16,
+        reserved: u32,
+    ) -> *mut c_void;
+    fn WinHttpOpenRequest(
+        connect: *mut c_void,
+        verb: *const u16,
+        object: *const u16,
+        version: *const u16,
+        referrer: *const u16,
+        accept_types: *const *const u16,
+        flags: u32,
+    ) -> *mut c_void;
+    fn WinHttpSendRequest(
+        request: *mut c_void,
+        headers: *const u16,
+        headers_len: u32,
+        optional: *const c_void,
+        optional_len: u32,
+        total_len: u32,
+        context: usize,
+    ) -> i32;
+    fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
+    fn WinHttpQueryHeaders(
+        request: *mut c_void,
+        info_level: u32,
+        name: *const u16,
+        buffer: *mut c_void,
+        buffer_len: *mut u32,
+        index: *mut u32,
+    ) -> i32;
+    fn WinHttpReadData(
+        request: *mut c_void,
+        buffer: *mut c_void,
+        to_read: u32,
+        read: *mut u32,
+    ) -> i32;
+    fn WinHttpSetTimeouts(
+        session: *mut c_void,
+        resolve: i32,
+        connect: i32,
+        send: i32,
+        receive: i32,
+    ) -> i32;
+    fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
+}
+
+fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("unsupported URL (only http/https)".into());
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let default_port = if secure { 443 } else { 80 };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(default_port)),
+        None => (host_port.to_string(), default_port),
+    };
+    if host.is_empty() {
+        return Err("empty host in URL".into());
+    }
+    Ok((secure, host, port, path.to_string()))
+}
+
+// Small blocking HTTPS/HTTP client. Returns (status, body); status 0 means the
+// request never reached the server.
+fn winhttp_request(
+    method: &str,
+    url: &str,
+    headers: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let (secure, host, port, path) = split_url(url)?;
+    unsafe {
+        let session = WinHttpOpen(
+            wide("dmc-netapp/0.1").as_ptr(),
+            0, // WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHttpOpen failed".into());
+        }
+        WinHttpSetTimeouts(session, 10_000, 10_000, 30_000, 60_000);
+
+        let connect = WinHttpConnect(session, wide(&host).as_ptr(), port, 0);
+        if connect.is_null() {
+            WinHttpCloseHandle(session);
+            return Err(format!("cannot connect to {host}"));
+        }
+
+        let request = WinHttpOpenRequest(
+            connect,
+            wide(method).as_ptr(),
+            wide(&path).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            if secure { WINHTTP_FLAG_SECURE } else { 0 },
+        );
+        if request.is_null() {
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest failed".into());
+        }
+
+        let header_block = if headers.is_empty() {
+            "\r\n".to_string()
+        } else {
+            format!("{headers}\r\n")
+        };
+        let header_w = wide(&header_block);
+        let body_bytes = body.unwrap_or("").as_bytes();
+        let body_ptr = if body_bytes.is_empty() {
+            std::ptr::null()
+        } else {
+            body_bytes.as_ptr() as *const c_void
+        };
+
+        // dwHeadersLength/dwOptionalLength = -1 means "null terminated" for
+        // headers; the body length is explicit.
+        let sent = WinHttpSendRequest(
+            request,
+            header_w.as_ptr(),
+            u32::MAX,
+            body_ptr,
+            body_bytes.len() as u32,
+            body_bytes.len() as u32,
+            0,
+        );
+        if sent == 0 {
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Err("request failed (DNS, TLS or timeout)".into());
+        }
+        if WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Err("no response from server".into());
+        }
+
+        let mut status = 0u32;
+        let mut size = 4u32;
+        let mut index = 0u32;
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            &mut status as *mut u32 as *mut c_void,
+            &mut size,
+            &mut index,
+        );
+
+        let mut out = Vec::new();
+        loop {
+            let mut buf = [0u8; 8192];
+            let mut read = 0u32;
+            let ok = WinHttpReadData(
+                request,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut read,
+            );
+            if ok == 0 || read == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+        }
+
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        Ok((status as u16, String::from_utf8_lossy(&out).into_owned()))
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn home_path() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn dotenv_get(path: &std::path::Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix(key) {
+            if let Some(v) = v.strip_prefix('=') {
+                let v = v.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+// Process env wins, then %USERPROFILE%\.env, then the WSL compose env files.
+fn env_secret(key: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(key) {
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    let candidates = [
+        home_path().join(".env"),
+        std::path::PathBuf::from(
+            r"",
+        ),
+        std::path::PathBuf::from(
+            r"",
+        ),
+    ];
+    candidates.iter().find_map(|p| dotenv_get(p, key))
+}
+
+fn gotify_config() -> Option<(String, String)> {
+    let mut url = env_secret("GOTIFY_URL");
+    let mut token = env_secret("GOTIFY_TOKEN").or_else(|| env_secret("GOTIFY_CLIENT_TOKEN"));
+
+    // ~/gotify-notify.conf uses "server-url = ..." / "access-token = ...".
+    if let Ok(text) = std::fs::read_to_string(home_path().join("gotify-notify.conf")) {
+        for line in text.lines() {
+            let line = line.trim();
+            if url.is_none() {
+                if let Some(v) = line.strip_prefix("server-url") {
+                    if let Some(v) = v.trim_start().strip_prefix('=') {
+                        url = Some(v.trim().trim_matches('"').to_string());
+                    }
+                }
+            }
+            if token.is_none() {
+                if let Some(v) = line.strip_prefix("access-token") {
+                    if let Some(v) = v.trim_start().strip_prefix('=') {
+                        token = Some(v.trim().trim_matches('"').to_string());
+                    }
+                }
+            }
+        }
+    }
+    let token = token?;
+    Some((
+        url.unwrap_or_else(|| "https://gotify.example.com".to_string()),
+        token,
+    ))
+}
+
+// Best effort: a failed notification never fails the caller.
+fn gotify_send(title: &str, message: &str, priority: u8) -> bool {
+    let Some((url, token)) = gotify_config() else {
+        return false;
+    };
+    let body = format!(
+        "{{\"title\":\"{}\",\"message\":\"{}\",\"priority\":{},\"extras\":{{\"client::display\":{{\"contentType\":\"text/markdown\"}}}}}}",
+        json_escape(title),
+        json_escape(message),
+        priority
+    );
+    let headers = format!("X-Gotify-Key: {token}\r\nContent-Type: application/json");
+    matches!(
+        winhttp_request("POST", &format!("{}/message", url.trim_end_matches('/')), &headers, Some(&body)),
+        Ok((status, _)) if (200..300).contains(&status)
+    )
+}
+
+struct PorkbunAuth {
+    key: String,
+    secret: String,
+}
+
+struct DnsRecord {
+    id: String,
+    name: String,
+    rtype: String,
+    content: String,
+    ttl: String,
+}
+
+fn parse_records(body: &str) -> Vec<DnsRecord> {
+    body.split('}')
+        .filter_map(|chunk| {
+            Some(DnsRecord {
+                id: json_field(chunk, "id")?,
+                name: json_field(chunk, "name")?,
+                rtype: json_field(chunk, "type")?,
+                content: json_field(chunk, "content")?,
+                ttl: json_field(chunk, "ttl").unwrap_or_else(|| "600".to_string()),
+            })
+        })
+        .collect()
+}
+
+fn usable_ipv4(ip: &str) -> bool {
+    matches!(ip.parse::<Ipv4Addr>(), Ok(a) if !a.is_loopback() && !a.is_link_local())
+}
+
+fn porkbun_post(auth: &PorkbunAuth, path: &str, extra: &str) -> Result<String, String> {
+    let mut body = format!(
+        "{{\"apikey\":\"{}\",\"secretapikey\":\"{}\"",
+        json_escape(&auth.key),
+        json_escape(&auth.secret)
+    );
+    if !extra.is_empty() {
+        body.push(',');
+        body.push_str(extra);
+    }
+    body.push('}');
+
+    let url = format!("https://api.porkbun.com/api/json/v3{path}");
+    let headers = "Content-Type: application/json\r\nAccept: application/json";
+    let delays = [2u64, 6u64];
+    let mut last = String::new();
+
+    for attempt in 0..3 {
+        match winhttp_request("POST", &url, headers, Some(&body)) {
+            Ok((status, text)) if (200..300).contains(&status) => {
+                let state = json_field(&text, "status").unwrap_or_default();
+                if state.eq_ignore_ascii_case("SUCCESS") {
+                    return Ok(text);
+                }
+                let msg = json_field(&text, "message").unwrap_or_default();
+                return Err(format!("Porkbun API error ({path}): {state} {msg}"));
+            }
+            Ok((status, text)) => {
+                let msg = json_field(&text, "message").unwrap_or_default();
+                last = format!("HTTP {status} {msg}");
+                // Auth/4xx fail fast; 429 and 5xx are worth retrying.
+                if !(status == 429 || status >= 500) || attempt == 2 {
+                    return Err(format!("Porkbun API call failed ({path}): {last}"));
+                }
+            }
+            Err(e) => {
+                last = e;
+                if attempt == 2 {
+                    return Err(format!("Porkbun API call failed ({path}): {last}"));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(delays[attempt]));
+        dbglog(&format!("porkbun {path} transient failure, retrying"));
+    }
+    Err(format!("Porkbun API call failed ({path}): {last}"))
+}
+
+fn ddns_run<F: Fn(String)>(log: &F) -> Result<String, String> {
+    let (Some(key), Some(secret)) = (env_secret("PORKBUN_API_KEY"), env_secret("PORKBUN_SECRET_API_KEY"))
+    else {
+        return Err("PORKBUN_API_KEY / PORKBUN_SECRET_API_KEY missing".into());
+    };
+    let auth = PorkbunAuth { key, secret };
+
+    let ip = primary_lan_ip();
+    if !usable_ipv4(&ip) {
+        return Err("no usable LAN IPv4 found".into());
+    }
+    let alias = adapter_alias_for(&ip);
+    log(format!("adapter '{alias}'  current IP {ip}"));
+
+    let domain = "example.com";
+    let listing = porkbun_post(&auth, &format!("/dns/retrieve/{domain}"), "")?;
+    let records = parse_records(&listing);
+
+    let dmc_name = format!("dmc.{domain}");
+    let Some(dmc) = records
+        .iter()
+        .find(|r| r.rtype == "CNAME" && r.name == dmc_name)
+    else {
+        return Err(format!("{dmc_name} CNAME not found"));
+    };
+
+    let current = dmc.content.clone();
+    log(format!("current: {dmc_name} CNAME {current}"));
+
+    let old_ip = current
+        .split('.')
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(".");
+    let old_ip_valid = usable_ipv4(&old_ip);
+    if !old_ip_valid {
+        log(format!(
+            "recorded content '{current}' does not start with a valid IPv4; A-record matching skipped"
+        ));
+    }
+
+    // Plan: the dmc CNAME, plus any A record still pointing at the old IP.
+    let mut plan: Vec<(String, String, String, String, String)> = Vec::new();
+    let wanted = format!("{ip}.nip.io");
+    if current != wanted {
+        plan.push((
+            dmc.id.clone(),
+            "dmc".to_string(),
+            "CNAME".to_string(),
+            wanted.clone(),
+            dmc.ttl.clone(),
+        ));
+    }
+    if old_ip_valid && old_ip != ip {
+        for r in &records {
+            if r.rtype == "A" && r.content == old_ip {
+                let short = r.name.split('.').next().unwrap_or(&r.name).to_string();
+                plan.push((
+                    r.id.clone(),
+                    short,
+                    "A".to_string(),
+                    ip.clone(),
+                    r.ttl.clone(),
+                ));
+            }
+        }
+    }
+
+    if plan.is_empty() {
+        log("[OK] already up to date".into());
+        return Ok("no changes".into());
+    }
+    for (_, name, rtype, content, ttl) in &plan {
+        log(format!("plan: {name} {rtype} {content} ttl={ttl}"));
+    }
+
+    for (id, name, rtype, content, ttl) in &plan {
+        let extra = format!(
+            "\"name\":\"{}\",\"type\":\"{}\",\"content\":\"{}\",\"ttl\":\"{}\"",
+            json_escape(name),
+            json_escape(rtype),
+            json_escape(content),
+            json_escape(ttl)
+        );
+        porkbun_post(&auth, &format!("/dns/edit/{domain}/{id}"), &extra)?;
+        log(format!("updated {name}.{domain} {rtype} {content}"));
+    }
+
+    log("flushing DNS cache ...".into());
+    flush_dns();
+
+    Ok(format!(
+        "**example.com** updated: {old_ip} -> {ip}\n\n{} record(s) edited ({})",
+        plan.len(),
+        plan.iter().map(|p| p.1.clone()).collect::<Vec<_>>().join(", ")
+    ))
+}
+
+fn native_ddns<F: Fn(String)>(log: F, notify: bool) -> i32 {
+    match ddns_run(&log) {
+        Ok(summary) => {
+            log(format!("[OK] {summary}"));
+            if notify {
+                gotify_send("Porkbun DDNS updated", &summary, 5);
+            }
+            0
+        }
+        Err(e) => {
+            log(format!("[FAIL] {e}"));
+            if notify {
+                gotify_send(
+                    "Porkbun DDNS failed",
+                    &format!("**example.com** update failed:\n\n{e}"),
+                    8,
+                );
+            }
+            1
+        }
+    }
+}
+
+fn start_native_ddns() {
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
+    post_to_js("BUSY|1");
+    std::thread::spawn(move || {
+        let t = tx.clone();
+        // Button runs stay silent in Gotify (same as -NoNotify in the script).
+        let code = native_ddns(move |line| {
+            let _ = t.send(Msg::Log(line));
+        }, false);
+        let _ = tx.send(Msg::Done(code));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Native network-change watcher: same order and state file as
+// Update-OnNetworkChange.ps1 (portproxy -> conditional AdGuard -> DDNS ->
+// flush -> "LANIP|WSLIP"), with exactly one Gotify summary per changed run.
+// ---------------------------------------------------------------------------
+
+fn watcher_state_path() -> std::path::PathBuf {
+    scripts_dir().join("state.txt")
+}
+
+fn dns_points_at_wsl(lan: &str, wsl: &str) -> bool {
+    if adapter_dns4(lan).iter().any(|s| s == wsl) {
+        return true;
+    }
+    nrpt_dot_rules()
+        .iter()
+        .any(|r| r.servers.iter().any(|s| s == wsl))
+}
+
+fn native_watcher<F: Fn(String)>(log: F, notify: bool) -> i32 {
+    let fail = |step: &str, reason: &str| -> i32 {
+        log(format!(
+            "[FAIL] {step} failed: {reason} State NOT updated; will retry on next network change."
+        ));
+        if notify {
+            gotify_send(
+                "Network watcher failed",
+                &format!("**{step}** failed:\n\n{reason}"),
+                8,
+            );
+        }
+        1
+    };
+
+    let lan = primary_lan_ip();
+    if !usable_ipv4(&lan) {
+        return fail("Detect LAN IP", "no usable IPv4 on a physical adapter");
+    }
+    let alias = adapter_alias_for(&lan);
+    if alias.is_empty() {
+        return fail("Detect LAN adapter", "no adapter owns the LAN IP");
+    }
+    let wsl = wsl_ip();
+    if !usable_ipv4(&wsl) {
+        return fail("Detect WSL IP", "could not determine the WSL eth0 IPv4");
+    }
+
+    let current = format!("{lan}|{wsl}");
+    log(format!("detected: LAN {lan} ({alias})  WSL {wsl}"));
+
+    let state_path = watcher_state_path();
+    let previous = std::fs::read_to_string(&state_path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if previous == current {
+        log(format!("IP unchanged ({current}). Nothing to do."));
+        return 0;
+    }
+    log(format!("IP changed: '{previous}' -> '{current}'"));
+
+    // 1) portproxy repair (native).
+    log("running portproxy repair ...".into());
+    if native_fix_ports(|line| log(format!("  {line}"))) != 0 {
+        return fail("PortProxy repair", "the native port repair returned a failure");
+    }
+
+    // 2) AdGuard rewrites, only when Windows DNS still points at the WSL IP.
+    let adguard_outcome;
+    if dns_points_at_wsl(&lan, &wsl) {
+        log("DNS points to the WSL IP -> updating AdGuard rewrites ...".into());
+        let code = native_fix_dns(|line| log(format!("  {line}")));
+        if code == 0 {
+            adguard_outcome = "updated";
+        } else if dns_points_at_wsl(&lan, &wsl) {
+            return fail("AdGuard rewrites", "native fix-dns failed and DNS still points at WSL");
+        } else {
+            adguard_outcome = "moot-adguard-down";
+            log("AdGuard not answering; DNS was reset, rewrites are moot while it is down".into());
+        }
+    } else {
+        adguard_outcome = "skipped-dns-not-pointing";
+        log("DNS does not point at the WSL IP; AdGuard rewrites skipped".into());
+    }
+
+    // 3) Porkbun DDNS (native).
+    log("updating Porkbun DDNS ...".into());
+    let ddns_summary = match ddns_run(&|line| log(format!("  {line}"))) {
+        Ok(summary) => summary,
+        Err(e) => return fail("Porkbun DDNS", &e),
+    };
+    log(format!("DDNS: {ddns_summary}"));
+
+    // 4) flush, then persist the IP pair only after everything succeeded.
+    log("flushing DNS cache ...".into());
+    flush_dns();
+    if let Some(dir) = state_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&state_path, current.as_bytes()) {
+        return fail("Save state", &e.to_string());
+    }
+    log(format!("[OK] done. State saved: {current}"));
+
+    if notify {
+        gotify_send(
+            "Network change handled",
+            &format!(
+                "**Network changed** ({previous} -> {current})\n\n- PortProxy: ok\n- AdGuard: {adguard_outcome}\n- DDNS: {ddns_summary}"
+            ),
+            5,
+        );
+    }
+    0
+}
+
+fn start_native_watcher() {
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
+    post_to_js("BUSY|1");
+    std::thread::spawn(move || {
+        let t = tx.clone();
+        // Button runs stay silent in Gotify; the scheduled watcher script owns
+        // its own summary and keeps using the .ps1 until the task is switched.
+        let code = native_watcher(move |line| {
+            let _ = t.send(Msg::Log(line));
+        }, false);
+        let _ = tx.send(Msg::Done(code));
+    });
+}
+
 // Real DNS query (example.com A) against a specific server. nslookup returns
 // exit code 0 on timeouts, so a full UDP query is the only trustworthy probe.
 fn dns_probe(server: &str) -> bool {
@@ -2185,7 +2775,6 @@ fn start_native_revertdns() {
 
 fn handle_js_command(cmd: &str) {
     let cmd = cmd.trim().trim_matches('"');
-    let dir = scripts_dir();
     // Actions that touch portproxy/DNS/registry need admin. When the window is
     // not elevated, the .ps1 helpers would relaunch themselves through a
     // visible PowerShell/UAC prompt, so refuse up front instead.
@@ -2203,16 +2792,8 @@ fn handle_js_command(cmd: &str) {
     match cmd {
         "fixports" => start_native_fixports(),
         "fixdns" => start_native_fixdns(),
-        "watcher" => start_action(Action {
-            label: "Run Watcher",
-            script: dir.join("Update-OnNetworkChange.ps1"),
-            args: &["-Hidden", "-NoNotify"],
-        }),
-        "ddns" => start_action(Action {
-            label: "Update DDNS",
-            script: dir.join("Update-PorkbunDDNS.ps1"),
-            args: &["-NoNotify"],
-        }),
+        "watcher" => start_native_watcher(),
+        "ddns" => start_native_ddns(),
         "revert" => start_native_revertdns(),
         "refresh" | "ready" => refresh_status(),
         "kill" => kill_child(),
@@ -2370,6 +2951,14 @@ fn main() {
     }
     if std::env::args().any(|a| a == "--revertdns") {
         let code = native_revert_dns(|line| dbglog(&format!("CLI {line}")));
+        std::process::exit(code);
+    }
+    if std::env::args().any(|a| a == "--ddns") {
+        let code = native_ddns(|line| dbglog(&format!("CLI {line}")), false);
+        std::process::exit(code);
+    }
+    if std::env::args().any(|a| a == "--watcher") {
+        let code = native_watcher(|line| dbglog(&format!("CLI {line}")), false);
         std::process::exit(code);
     }
     // Normal launch is elevated: fixing portproxy/DNS needs admin. Set
