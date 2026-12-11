@@ -7,8 +7,10 @@
 //! streaming their output into the log pane. Secrets stay in the
 //! scripts' own loaders (%USERPROFILE%\.env) — nothing secret here.
 
+#![windows_subsystem = "windows"]
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -74,6 +76,7 @@ struct MSG {
     l_private: u32,
 }
 
+#[link(name = "shell32")]
 extern "system" {
     fn RegisterClassExW(wcx: *const WNDCLASSEXW) -> u16;
     fn CreateWindowExW(
@@ -104,6 +107,14 @@ extern "system" {
     fn KillTimer(hwnd: HWND, id: usize) -> i32;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
     fn UpdateWindow(hwnd: HWND) -> i32;
+    fn ShellExecuteW(
+        hwnd: HWND,
+        op: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> isize;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -193,6 +204,7 @@ fn status_text(s: &Status) -> String {
 fn run_output(program: &str, args: &[&str]) -> String {
     match Command::new(program)
         .args(args)
+        .creation_flags(0x0800_0000)
         .stdin(Stdio::null())
         .output()
     {
@@ -263,7 +275,8 @@ fn spawn_child(tx: Sender<Msg>, action: Action) {
         .args(action.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000);
     match cmd.spawn() {
         Ok(mut child) => {
             let pid = child.id();
@@ -340,6 +353,7 @@ fn kill_child() {
     if let Some(pid) = CHILD_PID.lock().unwrap().take() {
         let _ = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -554,15 +568,19 @@ fn relaunch_elevated() -> bool {
         Ok(p) => p,
         Err(_) => return false,
     };
-    let ps = format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display());
-    Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let op = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    r > 32
 }
 
 fn main() {
