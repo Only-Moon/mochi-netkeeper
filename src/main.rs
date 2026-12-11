@@ -2887,6 +2887,9 @@ const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 const WM_CLOSE: u32 = 0x0010;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const WM_SETICON: u32 = 0x0080;
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
 const HTCAPTION: usize = 2;
 const SW_MINIMIZE: i32 = 6;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -3028,16 +3031,22 @@ fn main() {
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("DmcNetAppWin");
         let icon = {
-            let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
-            let ico = exe.join("mochi.ico");
-            dbglog(&format!("icon path={} exists={}", ico.display(), ico.exists()));
-            if ico.exists() {
-                let handle = LoadImageW(instance, wide(&ico.to_string_lossy()).as_ptr(), 1, 0, 0, 0x00000010);
-                dbglog(&format!("LoadImageW result={:?}", handle));
-                handle
-            } else {
-                std::ptr::null_mut()
+            let mut handle = std::ptr::null_mut();
+            let candidates: Vec<std::path::PathBuf> = vec![
+                std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("mochi.ico"))),
+                std::env::current_dir().ok().map(|d| d.join("mochi.ico")),
+                std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("git-repos/dmc-netapp/mochi.ico")),
+            ].into_iter().flatten().collect();
+            for ico in candidates {
+                if ico.exists() {
+                    handle = LoadImageW(instance, wide(&ico.to_string_lossy()).as_ptr(), 1, 0, 0, 0x00000010);
+                    if !handle.is_null() {
+                        dbglog(&format!("icon loaded from {}", ico.display()));
+                        break;
+                    }
+                }
             }
+            handle
         };
         let wcx = WNDCLASSEXW {
             size: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -3085,6 +3094,11 @@ fn main() {
         // Windows 11 rounded corners on the frameless shell.
         set_round_corners(hwnd);
         *HWND_MAIN.lock().unwrap() = hwnd as usize;
+        // Set window icons as fallback (in case class icon didn't take).
+        if !icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon as isize);
+        }
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
 
