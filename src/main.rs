@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! DMC Network Scripts — tiny std-only Win32 + WebView2 launcher for the
+//! Mochi — tiny std-only Win32 + WebView2 launcher for the
 //! network maintenance scripts in %USERPROFILE%\scripts.
 //!
 //! Format follows komo (WaitForMeKomorebi): a single embedded HTML/CSS/JS
@@ -19,6 +19,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 type HWND = *mut c_void;
+type HINSTANCE = *mut c_void;
+type HANDLE = *mut c_void;
 type HRESULT = i32;
 const S_OK: HRESULT = 0;
 const E_NOINTERFACE: HRESULT = -2147461262;
@@ -195,6 +197,7 @@ extern "system" {
     fn SendMessageW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize;
     fn PostMessageW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn LoadImageW(hinst: HINSTANCE, lpszname: *const u16, utype: u32, cxdesired: i32, cydesired: i32, fu_load: u32) -> HANDLE;
 }
 
 // mingw-w64 here ships no dwmapi import library, so resolve the call at
@@ -236,7 +239,7 @@ fn dbglog(msg: &str) {
     if !on {
         return;
     }
-    let path = std::env::temp_dir().join("dmc-netapp-debug.log");
+    let path = std::env::temp_dir().join("mochi-debug.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -621,7 +624,6 @@ struct Status {
 static TX: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static BUSY_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
-static CHILD_PID: Mutex<Option<u32>> = Mutex::new(None);
 
 // External tools (wsl.exe in particular) can wedge and never exit. Run each
 // one on a helper thread with a hard deadline so a stuck tool can never freeze
@@ -970,18 +972,6 @@ fn refresh_status() {
         let st = load_status();
         let _ = tx.send(Msg::Status(st));
     });
-}
-
-fn kill_child() {
-    if let Some(pid) = CHILD_PID.lock().unwrap().take() {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
 }
 
 // ---- native portproxy repair (no PowerShell) -------------------------------
@@ -2837,7 +2827,6 @@ fn handle_js_command(cmd: &str) {
         "ddns" => start_native_ddns(),
         "revert" => start_native_revertdns(),
         "refresh" | "ready" => refresh_status(),
-        "kill" => kill_child(),
         // Frameless shell controls (komo-style text buttons).
         "drag" => unsafe {
             let hwnd = *HWND_MAIN.lock().unwrap() as HWND;
@@ -2880,7 +2869,6 @@ fn drain_channel() {
             Msg::Done(code) => {
                 BUSY.store(false, Ordering::SeqCst);
                 *BUSY_SINCE.lock().unwrap() = None;
-                *CHILD_PID.lock().unwrap() = None;
                 post_to_js("BUSY|0");
                 let word = if code == 0 { "OK" } else { "FAIL" };
                 post_to_js(&format!("LOG|=== Done ({word}, exit {code}) ==="));
@@ -3039,6 +3027,18 @@ fn main() {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("DmcNetAppWin");
+        let icon = {
+            let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
+            let ico = exe.join("mochi.ico");
+            dbglog(&format!("icon path={} exists={}", ico.display(), ico.exists()));
+            if ico.exists() {
+                let handle = LoadImageW(instance, wide(&ico.to_string_lossy()).as_ptr(), 1, 0, 0, 0x00000010);
+                dbglog(&format!("LoadImageW result={:?}", handle));
+                handle
+            } else {
+                std::ptr::null_mut()
+            }
+        };
         let wcx = WNDCLASSEXW {
             size: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_DROPSHADOW,
@@ -3046,17 +3046,17 @@ fn main() {
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: instance,
-            h_icon: std::ptr::null_mut(),
+            h_icon: icon,
             h_cursor: LoadCursorW(instance, 32512 as *const u16),
             hbr_background: std::ptr::null_mut(),
             lpsz_menu_name: std::ptr::null(),
             lpsz_class_name: class_name.as_ptr(),
-            h_icon_sm: std::ptr::null_mut(),
+            h_icon_sm: icon,
         };
         if RegisterClassExW(&wcx) == 0 {
             std::process::exit(1);
         }
-        let title = wide("DMC Network");
+        let title = wide("Mochi");
         // Frameless komo-style shell: WS_POPUP, taskbar presence via
         // WS_EX_APPWINDOW, centered on the primary work area.
         let win_w = 434;
@@ -3098,8 +3098,8 @@ fn main() {
         let loader = LoadLibraryW(loader_w.as_ptr());
         if loader.is_null() {
             dbglog("loader load FAILED");
-            let t = wide("WebView2Loader.dll not found next to the exe. Copy it beside dmc-netapp.exe.");
-            let c = wide("DMC Network Scripts");
+            let t = wide("WebView2Loader.dll not found next to the exe. Copy it beside mochi.exe.");
+            let c = wide("Mochi");
             MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), 0x10);
             std::process::exit(1);
         }
@@ -3107,7 +3107,7 @@ fn main() {
         let proc = GetProcAddress(loader, proc_name.as_ptr());
         if proc.is_null() {
             let t = wide("CreateCoreWebView2EnvironmentWithOptions not found in WebView2Loader.dll.");
-            let c = wide("DMC Network Scripts");
+            let c = wide("Mochi");
             MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), 0x10);
             std::process::exit(1);
         }
@@ -3120,7 +3120,7 @@ fn main() {
         let udf_dir = std::env::var_os("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
-            .join("dmc-netapp");
+            .join("mochi");
         let _ = std::fs::create_dir_all(&udf_dir);
         let udf_w = wide(&udf_dir.to_string_lossy());
         dbglog(&format!("userDataFolder={}", udf_dir.display()));
