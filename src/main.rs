@@ -685,14 +685,8 @@ fn clean_ip_token(raw: &str) -> String {
 fn load_status() -> Status {
     dbglog("load_status start");
     let mut st = Status::default();
-    // primary LAN IPv4 via UDP socket (no packets leave the host)
-    let lan_ip = UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| {
-            s.connect("8.8.8.8:80")?;
-            s.local_addr()
-        })
-        .map(|a| a.ip().to_string())
-        .unwrap_or_default();
+    // primary LAN IPv4 (UDP probe, ipconfig fallback when offline)
+    let lan_ip = primary_lan_ip();
     st.lan = lan_ip.clone();
     st.dns = adapter_dns_for(&lan_ip);
     dbglog("load_status after adapter_dns_for");
@@ -1070,13 +1064,68 @@ fn port_open(ip: &str, port: u16) -> bool {
 }
 
 fn primary_lan_ip() -> String {
-    UdpSocket::bind("0.0.0.0:0")
+    // Fast path: UDP-connect picks the egress adapter Windows would use.
+    // Works with no route to the internet? No — with no Wi-Fi/Ethernet link
+    // the connect fails, so fall back to reading the configured IPv4 off the
+    // physical adapter via ipconfig. That keeps status + repairs usable
+    // offline (the "not connected to any wifi" failure).
+    let via_udp = UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| {
             s.connect("8.8.8.8:80")?;
             s.local_addr()
         })
         .map(|a| a.ip().to_string())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if usable_ipv4(&via_udp) {
+        return via_udp;
+    }
+    fallback_lan_ip_from_ipconfig()
+}
+
+// Pick the first usable IPv4 belonging to a physical adapter. Physical =
+// `netsh interface show interface` type "Dedicated" (Wi-Fi/Ethernet);
+// virtual switches (WSL/Hyper-V/VMware/Tailscale) report Internal/Loopback.
+// Two passes: physical adapters first, then any adapter except known
+// virtual ones, so a netsh failure still yields an answer.
+fn fallback_lan_ip_from_ipconfig() -> String {
+    let blocks = ipconfig_blocks();
+    let physical = physical_adapters();
+    let first_usable = |want_physical: bool| -> String {
+        for (header, body) in &blocks {
+            let alias = alias_from_header(header);
+            let is_physical = physical.iter().any(|p| p.eq_ignore_ascii_case(&alias));
+            if want_physical {
+                if !physical.is_empty() && !is_physical {
+                    continue;
+                }
+                if physical.is_empty() {
+                    // No netsh answer: skip obviously virtual adapters.
+                    let a = alias.to_lowercase();
+                    if a.contains("wsl")
+                        || a.contains("hyper-v")
+                        || a.contains("vmware")
+                        || a.contains("virtualbox")
+                        || a.contains("docker")
+                        || a.contains("tailscale")
+                    {
+                        continue;
+                    }
+                }
+            } else if is_physical {
+                continue; // already covered by the first pass when list known
+            }
+            let (ips, _) = adapter_ips_and_dns(body);
+            if let Some(ip) = ips.into_iter().find(|ip| usable_ipv4(ip)) {
+                return ip;
+            }
+        }
+        String::new()
+    };
+    let ip = first_usable(true);
+    if !ip.is_empty() {
+        return ip;
+    }
+    first_usable(false)
 }
 
 fn managed_connect_port(lport: u16) -> u16 {
