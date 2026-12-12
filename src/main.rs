@@ -45,6 +45,21 @@ const WM_TRAYICON: u32 = 0x0401;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_NULL: u32 = 0x0000;
+const WM_COMMAND: u32 = 0x0111;
+const WM_SETFONT: u32 = 0x0030;
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_RESETCONTENT: u32 = 0x0184;
+const LB_GETCURSEL: u32 = 0x0188;
+const LB_GETTEXT: u32 = 0x0189;
+const WS_OVERLAPPED: u32 = 0x0000_0000;
+const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_BORDER: u32 = 0x0080_0000;
+const WS_VSCROLL: u32 = 0x0020_0000;
+const WS_TABSTOP: u32 = 0x0001_0000;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const LBS_NOTIFY: u32 = 0x0001;
 const NIM_ADD: u32 = 0;
 const NIM_MODIFY: u32 = 1;
 const NIM_DELETE: u32 = 2;
@@ -245,6 +260,13 @@ unsafe extern "system" {
     fn SetCursor(cursor: *mut c_void) -> *mut c_void;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
     fn DestroyWindow(hwnd: HWND) -> i32;
+    fn GetDlgItem(hwnd: HWND, id: usize) -> HWND;
+    fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
+    fn GetWindowTextW(hwnd: HWND, buf: *mut u16, len: i32) -> i32;
+    fn GetWindowTextLengthW(hwnd: HWND) -> i32;
+    fn IsWindow(hwnd: HWND) -> i32;
+    fn SetFocus(hwnd: HWND) -> HWND;
+    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     fn GetCursorPos(pt: *mut POINT) -> i32;
     fn ScreenToClient(hwnd: HWND, pt: *mut POINT) -> i32;
 }
@@ -474,15 +496,16 @@ const WIN_H: i32 = 690;
 const R_HIDE: RECT = RECT { left: 346, top: 8, right: 378, bottom: 30 };
 const R_END: RECT = RECT { left: 382, top: 8, right: 408, bottom: 30 };
 
-// Action buttons: (label, command, rect). Indices 0..5 are actions;
+// Action buttons: (label, command, rect). Indices 0..6 are actions;
 // hide/end use R_HIDE/R_END and are not in this list.
-const ACTIONS: [(&str, &str, RECT); 6] = [
+const ACTIONS: [(&str, &str, RECT); 7] = [
     ("fix ports", "fixports", RECT { left: 18, top: 356, right: 113, bottom: 382 }),
     ("fix dns", "fixdns", RECT { left: 119, top: 356, right: 214, bottom: 382 }),
     ("watcher", "watcher", RECT { left: 220, top: 356, right: 315, bottom: 382 }),
     ("ddns", "ddns", RECT { left: 321, top: 356, right: 416, bottom: 382 }),
     ("revert dns", "revert", RECT { left: 18, top: 394, right: 113, bottom: 420 }),
     ("refresh", "refresh", RECT { left: 119, top: 394, right: 214, bottom: 420 }),
+    ("ports", "ports", RECT { left: 220, top: 394, right: 315, bottom: 420 }),
 ];
 
 #[repr(C)]
@@ -599,7 +622,7 @@ fn ui_invalidate_rect(logical: RECT) {
 // (logical) so its border is fully repainted. Hover/press feedback only
 // repaints the affected button instead of the whole window.
 fn invalidate_hit(i: usize) {
-    let r = if i < 6 { ACTIONS[i].2 } else if i == 6 { R_HIDE } else { R_END };
+    let r = if i < 7 { ACTIONS[i].2 } else if i == 7 { R_HIDE } else { R_END };
     ui_invalidate_rect(RECT {
         left: r.left - 2,
         top: r.top - 2,
@@ -628,7 +651,7 @@ fn in_rect(x: i32, y: i32, r: &RECT) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-// Hit test: 0..5 actions, 6 = hide, 7 = end, None = drag area.
+// Hit test: 0..6 actions, 7 = hide, 8 = end, None = drag area.
 // Mouse coordinates arrive physical (DPI-aware); convert to logical first.
 fn hit_test(x: i32, y: i32) -> Option<usize> {
     let s = ui_scale();
@@ -640,10 +663,10 @@ fn hit_test(x: i32, y: i32) -> Option<usize> {
         }
     }
     if in_rect(x, y, &R_HIDE) {
-        return Some(6);
+        return Some(7);
     }
     if in_rect(x, y, &R_END) {
-        return Some(7);
+        return Some(8);
     }
     None
 }
@@ -778,7 +801,7 @@ impl Painter {
 
     // 7x7 pixel glyphs, one per action button (index matches ACTIONS).
     fn button_icon(&self, kind: usize, x: i32, y: i32, color: u32) {
-        const GLYPHS: [[&str; 7]; 6] = [
+        const GLYPHS: [[&str; 7]; 7] = [
             // fix ports: plug (prongs, body, cable)
             [".#...#.", ".#...#.", ".#####.", "..###..", "...#...", "..###..", "......."],
             // fix dns: globe (outline, meridian, equator)
@@ -791,8 +814,10 @@ impl Painter {
             [".#####.", "...#...", "...#...", "...#...", ".#####.", "..###..", "...#..."],
             // refresh: open circle with arrowhead
             [".####.#", "#....##", "#......", "#......", "#......", "#....#.", ".####.."],
+            // ports: plus sign in a box (add/remove forwards)
+            [".#####.", "#.....#", "#..#..#", "#.#.#.#", "#..#..#", "#.....#", ".#####."],
         ];
-        let rows = GLYPHS[kind.min(5)];
+        let rows = GLYPHS[kind.min(6)];
         for (row, line) in rows.iter().enumerate() {
             for (col, ch) in line.chars().enumerate() {
                 if ch == '#' {
@@ -1958,6 +1983,112 @@ const MANAGED_PORTS: [(u16, u16); 6] = [
 ];
 const PRUNE_PORTS: [u16; 7] = [3000, 6881, 8443, 9443, 7547, 7557, 7567];
 
+// Managed/prune port lists live in %LOCALAPPDATA%\mochi\ports.conf (edited
+// from the GUI "ports" dialog). Missing file -> compiled-in defaults above.
+// Format: "listen:connect" lines, then a "[prune]" section with plain ports
+// to delete on the current LAN address (GUI removals land there).
+fn ports_conf_path() -> std::path::PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(base) if !base.is_empty() => {
+            std::path::PathBuf::from(base).join("mochi").join("ports.conf")
+        }
+        _ => std::env::temp_dir().join("mochi-ports.conf"),
+    }
+}
+
+#[derive(Clone)]
+struct PortsConfig {
+    managed: Vec<(u16, u16)>,
+    prune: Vec<u16>,
+}
+
+fn default_ports_config() -> PortsConfig {
+    PortsConfig {
+        managed: MANAGED_PORTS.to_vec(),
+        prune: PRUNE_PORTS.to_vec(),
+    }
+}
+
+fn load_ports_config() -> PortsConfig {
+    let path = ports_conf_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return default_ports_config();
+    };
+    let mut managed: Vec<(u16, u16)> = Vec::new();
+    let mut prune: Vec<u16> = Vec::new();
+    let mut in_prune = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[prune]" {
+            in_prune = true;
+            continue;
+        }
+        if line == "[managed]" {
+            in_prune = false;
+            continue;
+        }
+        if in_prune {
+            let num = line.split(':').next().unwrap_or("").trim();
+            match num.parse::<u16>() {
+                Ok(port) if port != 0 && !prune.contains(&port) => prune.push(port),
+                _ => dbglog(&format!("ports.conf: skipping bad prune line '{line}'")),
+            }
+            continue;
+        }
+        let bad = |line: &str| dbglog(&format!("ports.conf: skipping bad line '{line}'"));
+        let Some((a, b)) = line.split_once(':') else {
+            bad(line);
+            continue;
+        };
+        match (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+            (Ok(listen), Ok(connect)) if listen != 0 && connect != 0 => {
+                if managed.iter().any(|(l, _)| *l == listen) {
+                    dbglog(&format!("ports.conf: duplicate listen {listen} skipped"));
+                } else if managed.len() < 64 {
+                    managed.push((listen, connect));
+                }
+            }
+            _ => bad(line),
+        }
+    }
+    managed.sort_by_key(|(l, _)| *l);
+    PortsConfig { managed, prune }
+}
+
+fn managed_ports() -> Vec<(u16, u16)> {
+    load_ports_config().managed
+}
+
+fn prune_ports() -> Vec<u16> {
+    load_ports_config().prune
+}
+
+fn save_ports_config(cfg: &PortsConfig) -> Result<(), String> {
+    let path = ports_conf_path();
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not create state dir {}: {e}", dir.display()))?;
+    let mut out = String::from("# mochi managed ports: listen:connect\n[managed]\n");
+    for (l, c) in &cfg.managed {
+        out.push_str(&format!("{l}:{c}\n"));
+    }
+    out.push_str("[prune]\n");
+    for port in &cfg.prune {
+        out.push_str(&format!("{port}\n"));
+    }
+    let tmp = dir.join(format!(".mochi-ports.tmp{}", std::process::id()));
+    std::fs::write(&tmp, &out).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| format!("could not save {}: {e}", path.display()))
+}
+
 #[derive(Clone)]
 struct PpRule {
     listen: String,
@@ -2128,7 +2259,7 @@ fn fallback_lan_ip_from_ipconfig() -> String {
 }
 
 fn managed_connect_port(lport: u16) -> u16 {
-    MANAGED_PORTS
+    managed_ports()
         .iter()
         .find(|(p, _)| *p == lport)
         .map(|(_, c)| *c)
@@ -2256,11 +2387,13 @@ fn native_fix_ports<F: Fn(String)>(log: F) -> i32 {
         log("  [warn] WSL networkingMode=mirrored detected - portproxy is usually unnecessary in mirrored mode; applying anyway".into());
     }
 
+    let managed = managed_ports();
+    let prune = prune_ports();
     let mut prune_failures = 0;
 
     // 1. drop legacy ports left by older setups on the current listen address
     for r in pp_rows("v4tov4") {
-        if r.listen == lan && PRUNE_PORTS.contains(&r.lport) {
+        if r.listen == lan && prune.contains(&r.lport) {
             if pp_delete("v4tov4", &r) {
                 log(format!("  pruned legacy {lan}:{}", r.lport));
             } else {
@@ -2272,10 +2405,10 @@ fn native_fix_ports<F: Fn(String)>(log: F) -> i32 {
 
     // 2. drop managed rules that listen elsewhere or point at a stale guest
     for r in pp_rows("v4tov4") {
-        if !MANAGED_PORTS.iter().any(|(p, _)| *p == r.lport) {
+        if !managed.iter().any(|(p, _)| *p == r.lport) {
             continue;
         }
-        let expect_cport = managed_connect_port(r.lport);
+        let expect_cport = managed.iter().find(|(p, _)| *p == r.lport).map(|(_, c)| *c).unwrap_or(r.lport);
         if r.listen != lan {
             if pp_delete("v4tov4", &r) {
                 log(format!(
@@ -2319,7 +2452,7 @@ fn native_fix_ports<F: Fn(String)>(log: F) -> i32 {
 
     // 4. ensure every managed rule exists
     let current = pp_rows("v4tov4");
-    for (lport, cport) in MANAGED_PORTS {
+    for &(lport, cport) in &managed {
         let ok = current.iter().any(|r| {
             r.listen == lan && r.lport == lport && r.connect == wsl && r.cport == cport
         });
@@ -2338,7 +2471,7 @@ fn native_fix_ports<F: Fn(String)>(log: F) -> i32 {
     // 5. verify config and live listener
     let final_rules = pp_rows("v4tov4");
     let mut failures = 0;
-    for (lport, cport) in MANAGED_PORTS {
+    for &(lport, cport) in &managed {
         let cfg = final_rules.iter().any(|r| {
             r.listen == lan && r.lport == lport && r.connect == wsl && r.cport == cport
         });
@@ -4446,6 +4579,327 @@ fn run_action(
     });
 }
 
+// ---- ports editor dialog ---------------------------------------------------
+// Small standard-controls popup listing managed forwards. Add/remove persist
+// to ports.conf and apply/remove the live netsh rule immediately when the
+// last known status snapshot has both IPs (no subprocess stalls on the GUI
+// thread); otherwise the change applies on the next Fix Ports/watcher run.
+static PORTS_DLG: Mutex<usize> = Mutex::new(0);
+static PORTS_CLASS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PORTS_FONT: Mutex<usize> = Mutex::new(0);
+
+const ID_PORTS_LIST: usize = 101;
+const ID_PORTS_LISTEN: usize = 102;
+const ID_PORTS_CONNECT: usize = 103;
+const ID_PORTS_ADD: usize = 104;
+const ID_PORTS_REMOVE: usize = 105;
+const ID_PORTS_CLOSE: usize = 106;
+const ID_PORTS_STATUS: usize = 107;
+
+fn ports_status(hwnd: HWND, text: &str) {
+    unsafe {
+        let h = GetDlgItem(hwnd, ID_PORTS_STATUS);
+        if !h.is_null() {
+            SetWindowTextW(h, wide(text).as_ptr());
+        }
+    }
+}
+
+fn ports_dlg_text(hwnd: HWND, id: usize) -> String {
+    unsafe {
+        let h = GetDlgItem(hwnd, id);
+        if h.is_null() {
+            return String::new();
+        }
+        let len = GetWindowTextLengthW(h).max(0) as usize;
+        let mut buf = vec![0u16; len + 1];
+        let got = GetWindowTextW(h, buf.as_mut_ptr(), (len + 1) as i32).max(0) as usize;
+        String::from_utf16_lossy(&buf[..got])
+    }
+}
+
+fn ports_dlg_refresh_list(hwnd: HWND) {
+    unsafe {
+        let list = GetDlgItem(hwnd, ID_PORTS_LIST);
+        if list.is_null() {
+            return;
+        }
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        for (l, c) in managed_ports() {
+            let t = wide(&format!("{l} -> {c}"));
+            SendMessageW(list, LB_ADDSTRING, 0, t.as_ptr() as isize);
+        }
+    }
+}
+
+fn ports_dialog_add(hwnd: HWND) {
+    let listen_s = ports_dlg_text(hwnd, ID_PORTS_LISTEN);
+    let connect_s = ports_dlg_text(hwnd, ID_PORTS_CONNECT);
+    let listen: u16 = match listen_s.trim().parse() {
+        Ok(v) if v != 0 => v,
+        _ => {
+            ports_status(hwnd, "enter a listen port (1-65535)");
+            return;
+        }
+    };
+    let connect: u16 = match connect_s.trim().parse() {
+        Ok(v) if v != 0 => v,
+        _ => listen,
+    };
+    let mut cfg = load_ports_config();
+    if cfg.managed.iter().any(|(l, _)| *l == listen) {
+        ports_status(hwnd, &format!("{listen} is already in the list"));
+        return;
+    }
+    if cfg.managed.len() >= 64 {
+        ports_status(hwnd, "port list is full (64 max)");
+        return;
+    }
+    cfg.managed.push((listen, connect));
+    cfg.managed.sort_by_key(|(l, _)| *l);
+    cfg.prune.retain(|p| *p != listen);
+    if let Err(e) = save_ports_config(&cfg) {
+        ports_status(hwnd, &format!("[FAIL] {e}"));
+        return;
+    }
+    ports_dlg_refresh_list(hwnd);
+    // Live-apply from the cached status snapshot only (no subprocesses here).
+    let (lan, wsl) = {
+        let st = lock_or_recover(&UI_STATE);
+        (st.status.lan.clone(), st.status.wsl.clone())
+    };
+    if usable_ipv4(&lan) && usable_ipv4(&wsl) {
+        if pp_add(&lan, listen, &wsl, connect) {
+            ports_status(hwnd, &format!("added {lan}:{listen} -> {wsl}:{connect}"));
+            ui_append_log(format!("ports: added {lan}:{listen} -> {wsl}:{connect}"));
+        } else {
+            let msg = format!("saved {listen}->{connect}; live add failed (needs admin?) - Fix Ports will retry");
+            ports_status(hwnd, &msg);
+            ui_append_log(format!("[FAIL] ports: {msg}"));
+        }
+    } else {
+        ports_status(hwnd, "saved; applies on next Fix Ports / watcher run");
+        ui_append_log(format!("ports: saved {listen}->{connect} (applies on next Fix Ports)"));
+    }
+}
+
+fn ports_dialog_remove(hwnd: HWND) {
+    let (listen, lutext) = unsafe {
+        let list = GetDlgItem(hwnd, ID_PORTS_LIST);
+        if list.is_null() {
+            return;
+        }
+        let sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
+        if sel < 0 {
+            ports_status(hwnd, "select a port in the list first");
+            return;
+        }
+        let mut buf = vec![0u16; 64];
+        let got = SendMessageW(list, LB_GETTEXT, sel as usize, buf.as_mut_ptr() as isize).max(0) as usize;
+        let text = String::from_utf16_lossy(&buf[..got.min(63)]).to_string();
+        let lp: u16 = match text.split(" -> ").next().unwrap_or("").trim().parse() {
+            Ok(v) => v,
+            Err(_) => {
+                ports_status(hwnd, "could not read selected port");
+                return;
+            }
+        };
+        (lp, text)
+    };
+    let _ = lutext;
+    let mut cfg = load_ports_config();
+    cfg.managed.retain(|(l, _)| *l != listen);
+    if !cfg.prune.contains(&listen) {
+        cfg.prune.push(listen);
+    }
+    if let Err(e) = save_ports_config(&cfg) {
+        ports_status(hwnd, &format!("[FAIL] {e}"));
+        return;
+    }
+    ports_dlg_refresh_list(hwnd);
+    let (lan, wsl) = {
+        let st = lock_or_recover(&UI_STATE);
+        (st.status.lan.clone(), st.status.wsl.clone())
+    };
+    let mut live = "saved".to_string();
+    if usable_ipv4(&lan) {
+        for r in pp_rows("v4tov4") {
+            if r.listen == lan && r.lport == listen {
+                if pp_delete("v4tov4", &r) {
+                    live = format!("removed live {lan}:{listen}");
+                } else {
+                    live = format!("[FAIL] could not remove live {lan}:{listen}");
+                }
+            }
+        }
+    }
+    let _ = wsl;
+    ports_status(hwnd, &format!("removed {listen}: {live}"));
+    ui_append_log(format!("ports: removed {listen} ({live})"));
+}
+
+extern "system" fn ports_dlg_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    match msg {
+        WM_CREATE => {
+            let scale = ui_scale();
+            let s = |v: i32| sc(v, scale);
+            let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+            let mut font = *lock_or_recover(&PORTS_FONT) as HGDIOBJ;
+            if font.is_null() {
+                font = make_font(s(11), 400, "Segoe UI");
+                *lock_or_recover(&PORTS_FONT) = font as usize;
+            }
+            let child = |class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize| -> HWND {
+                unsafe {
+                    let c = CreateWindowExW(
+                        0,
+                        wide(class).as_ptr(),
+                        wide(text).as_ptr(),
+                        WS_CHILD | WS_VISIBLE | style,
+                        s(x), s(y), s(w), s(h),
+                        hwnd,
+                        id as *mut c_void,
+                        instance,
+                        std::ptr::null_mut(),
+                    );
+                    if !c.is_null() {
+                        SendMessageW(c, WM_SETFONT, font as usize, 1);
+                    }
+                    c
+                }
+            };
+            child("STATIC", "managed forwards (listen -> connect):", 0, 12, 10, 276, 20, 0);
+            child(
+                "LISTBOX", "",
+                WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY,
+                12, 34, 276, 186, ID_PORTS_LIST,
+            );
+            child("STATIC", "listen port", 0, 12, 230, 120, 18, 0);
+            child("STATIC", "connect port (blank = same)", 0, 146, 230, 142, 18, 0);
+            child("EDIT", "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 12, 250, 118, 26, ID_PORTS_LISTEN);
+            child("EDIT", "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 146, 250, 130, 26, ID_PORTS_CONNECT);
+            child("BUTTON", "add", WS_TABSTOP, 12, 288, 84, 28, ID_PORTS_ADD);
+            child("BUTTON", "remove", WS_TABSTOP, 104, 288, 84, 28, ID_PORTS_REMOVE);
+            child("BUTTON", "close", WS_TABSTOP, 196, 288, 92, 28, ID_PORTS_CLOSE);
+            child("STATIC", "", 0, 12, 322, 276, 18, ID_PORTS_STATUS);
+            ports_dlg_refresh_list(hwnd);
+            0
+        }
+        WM_COMMAND => {
+            let id = wp & 0xffff;
+            let notify = (wp >> 16) & 0xffff;
+            match id {
+                ID_PORTS_ADD if notify == 0 => ports_dialog_add(hwnd),
+                ID_PORTS_REMOVE if notify == 0 => ports_dialog_remove(hwnd),
+                ID_PORTS_CLOSE if notify == 0 => unsafe { DestroyWindow(hwnd); },
+                ID_PORTS_LIST if notify == 2 => {
+                    // LBN_SELCHANGE: fill the edit boxes from the selection.
+                    unsafe {
+                        let list = GetDlgItem(hwnd, ID_PORTS_LIST);
+                        let sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                        if sel >= 0 {
+                            let mut buf = vec![0u16; 64];
+                            let got = SendMessageW(list, LB_GETTEXT, sel as usize, buf.as_mut_ptr() as isize).max(0) as usize;
+                            let text = String::from_utf16_lossy(&buf[..got.min(63)]).to_string();
+                            if let Some((a, b)) = text.split_once(" -> ") {
+                                let eh = GetDlgItem(hwnd, ID_PORTS_LISTEN);
+                                if !eh.is_null() {
+                                    SetWindowTextW(eh, wide(a.trim()).as_ptr());
+                                }
+                                let eh = GetDlgItem(hwnd, ID_PORTS_CONNECT);
+                                if !eh.is_null() {
+                                    SetWindowTextW(eh, wide(b.trim()).as_ptr());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            unsafe { DestroyWindow(hwnd) };
+            0
+        }
+        WM_DESTROY => {
+            *lock_or_recover(&PORTS_DLG) = 0;
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn open_ports_dialog() {
+    unsafe {
+        let existing = *lock_or_recover(&PORTS_DLG) as HWND;
+        if !existing.is_null() && IsWindow(existing) != 0 {
+            SetForegroundWindow(existing);
+            return;
+        }
+        let instance = GetModuleHandleW(std::ptr::null());
+        if !PORTS_CLASS_OK.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let cn = wide("MochiPortsDlg");
+            let wcx = WNDCLASSEXW {
+                size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DROPSHADOW,
+                lpfn_wnd_proc: ports_dlg_proc as *const () as usize,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: instance,
+                h_icon: std::ptr::null_mut(),
+                h_cursor: LoadCursorW(instance, 32512 as *const u16),
+                // COLOR_BTNFACE + 1 is the stock dialog background brush.
+                hbr_background: (15usize + 1) as *mut c_void,
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: cn.as_ptr(),
+                h_icon_sm: std::ptr::null_mut(),
+            };
+            if RegisterClassExW(&wcx) == 0 {
+                PORTS_CLASS_OK.store(false, std::sync::atomic::Ordering::SeqCst);
+                ui_append_log("[FAIL] ports: could not create dialog class".into());
+                return;
+            }
+        }
+        let scale = ui_scale();
+        let w = sc(300, scale);
+        let h = sc(352, scale);
+        let sw = GetSystemMetrics(0);
+        let sh = GetSystemMetrics(1);
+        let mother = *lock_or_recover(&HWND_MAIN) as HWND;
+        let mut mx = 0i32;
+        let mut my = 0i32;
+        if !mother.is_null() {
+            GetCursorPos(&mut POINT { x: 0, y: 0 });
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(mother, &mut r) != 0 {
+                mx = r.left;
+                my = r.top;
+            }
+        }
+        let x = (mx + ((sw - w) / 2 - mx).max(0)).max(0);
+        let y = (my + ((sh - h) / 2 - my).max(0)).max(0);
+        dbglog(&format!("ports dialog create x={x} y={y} w={w} h={h} scale={scale} sw={sw} sh={sh}"));
+        let hwnd = CreateWindowExW(
+            0,
+            wide("MochiPortsDlg").as_ptr(),
+            wide("Mochi - ports").as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            x, y, w, h,
+            mother,
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            ui_append_log("[FAIL] ports: could not open dialog".into());
+            return;
+        }
+        *lock_or_recover(&PORTS_DLG) = hwnd as usize;
+        SetForegroundWindow(hwnd);
+    }
+}
+
 fn handle_command(cmd: &str) {
     let cmd = cmd.trim().trim_matches('"');
     // Actions that touch portproxy/DNS/registry need admin. When the window
@@ -4468,6 +4922,7 @@ fn handle_command(cmd: &str) {
         "ddns" => start_native_ddns(),
         "revert" => start_native_revertdns(),
         "refresh" | "ready" => refresh_status(),
+        "ports" => open_ports_dialog(),
         // Frameless shell controls (komo-style text buttons).
         "drag" => unsafe {
             let hwnd = *lock_or_recover(&HWND_MAIN) as HWND;
@@ -4694,11 +5149,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             match hit_test(x, y) {
-                Some(6) => {
+                Some(7) => {
                     handle_command("win-min");
                     0
                 }
-                Some(7) => {
+                Some(8) => {
                     handle_command("win-close");
                     0
                 }
@@ -4771,7 +5226,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize
         WM_KEYDOWN => {
             // 1-6 run the action buttons in order; R refreshes; Esc hides.
             match wp {
-                0x31..=0x36 => handle_command(ACTIONS[wp - 0x31].1),
+                0x31..=0x37 => handle_command(ACTIONS[wp - 0x31].1),
                 0x52 => handle_command("refresh"),
                 0x1B => unsafe {
                     ShowWindow(hwnd, SW_HIDE);
