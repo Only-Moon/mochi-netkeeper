@@ -1,7 +1,7 @@
 # Mochi
 
 Tiny Windows launcher (std-only Rust + OS WebView2, zero crates) for
-the network maintenance scripts in `%USERPROFILE%\scripts`.
+the author's network maintenance scripts.
 The front-end is one HTML/CSS/JS page (`ui.html`, compiled into the exe)
 with a komo-style flat dark UI — status tiles, action buttons, streaming
 activity pane — hosted in the system WebView2 runtime. No Electron, no
@@ -17,10 +17,10 @@ $env:PATH = "$HOME\.rustup\toolchains\stable-x86_64-pc-windows-gnu\bin;$env:PATH
 cargo build --release
 ```
 
-Output: `target\release\dmc-netapp.exe` (~0.5 MB). Rename to `mochi.exe` and
-copy it anywhere alongside `WebView2Loader.dll` and `mochi.ico` — the app
-loads them dynamically; the Win11 WebView2 runtime itself is already installed.
-The repo copies (`dmc-netapp.exe`, `WebView2Loader.dll`) are gitignored.
+Output: `target\release\mochi.exe` (~0.5 MB). Copy it anywhere alongside
+`WebView2Loader.dll` and `mochi.ico` — the app loads them dynamically; the
+Win11 WebView2 runtime itself is already installed.
+The repo copies (`mochi.exe`, `WebView2Loader.dll`) are gitignored.
 
 ## Behaviour
 
@@ -61,7 +61,7 @@ The repo copies (`dmc-netapp.exe`, `WebView2Loader.dll`) are gitignored.
   `mochi.exe --ddns` runs it headless and exits 0/1. Button runs stay
   silent in Gotify.
 - **Run Watcher is fully native** (no PowerShell): detects LAN + WSL IPs,
-  compares them with `scripts\state.txt`, and only on a
+  compares them with the watcher state file (`state.txt`), and only on a
   change runs portproxy repair, conditional AdGuard rewrite sync (only
   when DNS points at the WSL IP), then DDNS, flushes, and saves the state
   pair. The state file is written only after every step succeeds, so a

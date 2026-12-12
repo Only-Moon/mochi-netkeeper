@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 //! Mochi — tiny std-only Win32 + WebView2 launcher for the
-//! network maintenance scripts in %USERPROFILE%\scripts.
+//! author's network maintenance scripts.
 //!
 //! Format follows komo (WaitForMeKomorebi): a single embedded HTML/CSS/JS
 //! page hosted in the OS WebView2 runtime — no Electron, no crates.
@@ -617,7 +617,7 @@ struct Status {
     wsl: String,
     dns: String,
     nrpt: String,
-    dmc: String,
+    record_host: String,
     portproxy_ok: bool,
 }
 
@@ -680,7 +680,7 @@ fn clean_ip_token(raw: &str) -> String {
 
 // Native status (no pwsh): UDP-connect trick for the primary LAN IPv4,
 // ipconfig.exe parsing for that adapter's DNS servers, registry for
-// NRPT, system resolver (getaddrinfo via std) for dmc, wsl.exe and
+// NRPT, system resolver (getaddrinfo via std) for the DDNS record, wsl.exe and
 // netsh.exe child processes for WSL IP / portproxy presence.
 fn load_status() -> Status {
     dbglog("load_status start");
@@ -692,7 +692,7 @@ fn load_status() -> Status {
     dbglog("load_status after adapter_dns_for");
     st.nrpt = nrpt_dot_servers();
     dbglog("load_status after nrpt");
-    st.dmc = std::net::ToSocketAddrs::to_socket_addrs(&("home.example.com", 443))
+    st.record_host = std::net::ToSocketAddrs::to_socket_addrs(&("home.example.com", 443))
         .ok()
         .and_then(|mut it| it.find_map(|a| match a.ip() {
             std::net::IpAddr::V4(v4) => Some(v4.to_string()),
@@ -955,7 +955,6 @@ fn scripts_dir() -> std::path::PathBuf {
     std::env::var_os("USERPROFILE")
         .map(std::path::PathBuf::from)
         .unwrap_or_default()
-        .join("scripts")
         .join("scripts")
 }
 
@@ -1540,9 +1539,7 @@ fn adguard_creds() -> Option<(String, String)> {
     if let Some(home) = std::env::var_os("USERPROFILE") {
         paths.push(std::path::PathBuf::from(home).join(".env"));
     }
-    paths.push(std::path::PathBuf::from(
-        r"",
-    ));
+    paths.push(std::path::PathBuf::from(""));
     let mut user: Option<String> = None;
     let mut pass: Option<String> = None;
     for p in paths {
@@ -1737,7 +1734,7 @@ fn winhttp_request(
     let (secure, host, port, path) = split_url(url)?;
     unsafe {
         let session = WinHttpOpen(
-            wide("dmc-netapp/0.1").as_ptr(),
+            wide("mochi/0.1").as_ptr(),
             0, // WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
             std::ptr::null(),
             std::ptr::null(),
@@ -1888,12 +1885,8 @@ fn env_secret(key: &str) -> Option<String> {
     }
     let candidates = [
         home_path().join(".env"),
-        std::path::PathBuf::from(
-            r"",
-        ),
-        std::path::PathBuf::from(
-            r"",
-        ),
+        std::path::PathBuf::from(""),
+        std::path::PathBuf::from(""),
     ];
     candidates.iter().find_map(|p| dotenv_get(p, key))
 }
@@ -2044,16 +2037,16 @@ fn ddns_run<F: Fn(String)>(log: &F) -> Result<String, String> {
     let listing = porkbun_post(&auth, &format!("/dns/retrieve/{domain}"), "")?;
     let records = parse_records(&listing);
 
-    let dmc_name = format!("dmc.{domain}");
-    let Some(dmc) = records
+    let record_name = format!("home.{domain}");
+    let Some(rec) = records
         .iter()
-        .find(|r| r.rtype == "CNAME" && r.name == dmc_name)
+        .find(|r| r.rtype == "CNAME" && r.name == record_name)
     else {
-        return Err(format!("{dmc_name} CNAME not found"));
+        return Err(format!("{record_name} CNAME not found"));
     };
 
-    let current = dmc.content.clone();
-    log(format!("current: {dmc_name} CNAME {current}"));
+    let current = rec.content.clone();
+    log(format!("current: {record_name} CNAME {current}"));
 
     let old_ip = current
         .split('.')
@@ -2067,16 +2060,16 @@ fn ddns_run<F: Fn(String)>(log: &F) -> Result<String, String> {
         ));
     }
 
-    // Plan: the dmc CNAME, plus any A record still pointing at the old IP.
+    // Plan: the record CNAME, plus any A record still pointing at the old IP.
     let mut plan: Vec<(String, String, String, String, String)> = Vec::new();
     let wanted = format!("{ip}.nip.io");
     if current != wanted {
         plan.push((
-            dmc.id.clone(),
-            "dmc".to_string(),
+            rec.id.clone(),
+            "home".to_string(),
             "CNAME".to_string(),
             wanted.clone(),
-            dmc.ttl.clone(),
+            rec.ttl.clone(),
         ));
     }
     if old_ip_valid && old_ip != ip {
@@ -2863,7 +2856,7 @@ fn handle_js_command(cmd: &str) {
         let tx = TX.lock().unwrap().as_ref().cloned();
         if let Some(tx) = tx {
             let _ = tx.send(Msg::Log(
-                "[FAIL] this window is not elevated - close it and rerun dmc-netapp.exe (accept the UAC prompt)"
+                "[FAIL] this window is not elevated - close it and rerun mochi.exe (accept the UAC prompt)"
                     .to_string(),
             ));
         }
@@ -2897,7 +2890,7 @@ fn handle_js_command(cmd: &str) {
 fn handle_status(st: &Status) {
     let payload = format!(
         "STATUS|{}|{}|{}|{}|{}|{}",
-        st.lan, st.wsl, st.dns, st.nrpt, if st.portproxy_ok { "1" } else { "0" }, st.dmc
+        st.lan, st.wsl, st.dns, st.nrpt, if st.portproxy_ok { "1" } else { "0" }, st.record_host
     );
     post_to_js(&payload);
 }
@@ -3177,7 +3170,7 @@ fn main() {
         let create_env: FnCreateEnv = std::mem::transmute(proc);
         let handler = leak_handler_env();
         // Explicit standard user-data folder (like other WebView2 apps):
-        // %LOCALAPPDATA%\dmc-netapp — default (<exe>.WebView2 beside exe in
+        // %LOCALAPPDATA%\mochi — default (<exe>.WebView2 beside exe in
         // the repo dir) correlated with the browser child exiting ~1s after
         // spawn (white screen). A/B test 2026-12-11.
         let udf_dir = std::env::var_os("LOCALAPPDATA")
