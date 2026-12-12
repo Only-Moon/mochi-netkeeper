@@ -1,11 +1,11 @@
 #![windows_subsystem = "windows"]
-//! DMC Network Scripts — tiny std-only Win32 + WebView2 launcher for the
-//! network maintenance scripts in %USERPROFILE%\scripts.
+//! Mochi - tiny std-only native Win32 launcher for the network maintenance
+//! scripts in %USERPROFILE%\scripts (v2: native rewrite).
 //!
-//! Format follows komo (WaitForMeKomorebi): a single embedded HTML/CSS/JS
-//! page hosted in the OS WebView2 runtime — no Electron, no crates.
-//! Every action runs natively in Rust (ipconfig, registry, netsh, plain HTTP
-//! to AdGuard/Porkbun/Gotify, UDP DNS probe); no PowerShell is spawned.
+//! Format follows komo (WaitForMeKomorebi): one frameless, custom-painted
+//! window - no WebView2, no Electron, no crates. Every action runs natively
+//! in Rust (ipconfig, registry, netsh, plain HTTP to AdGuard/Porkbun/Gotify,
+//! UDP DNS probe); no PowerShell is spawned.
 //! No secrets in the app: the .env file is read locally, values never logged.
 
 use std::ffi::c_void;
@@ -19,6 +19,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 type HWND = *mut c_void;
+type HINSTANCE = *mut c_void;
+type HANDLE = *mut c_void;
 type HRESULT = i32;
 const S_OK: HRESULT = 0;
 const E_NOINTERFACE: HRESULT = -2147461262;
@@ -67,29 +69,6 @@ struct MSG {
     pt_y: i32,
     l_private: u32,
 }
-
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq)]
-struct Guid {
-    d1: u32,
-    d2: u16,
-    d3: u16,
-    d4: [u8; 8],
-}
-const IID_UNKNOWN: Guid = Guid {
-    d1: 0,
-    d2: 0,
-    d3: 0,
-    d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
-};
-// Handler interface IIDs (from WebView2.h). QI must answer these or the
-// loader treats our handlers as invalid objects.
-const IID_ENV_COMPLETED: Guid = Guid { d1: 0x4e8a3389, d2: 0xc9d8, d3: 0x4bd2, d4: [0xb6, 0xb5, 0x12, 0x4f, 0xee, 0x6c, 0xc1, 0x4d] };
-const IID_CTRL_COMPLETED: Guid = Guid { d1: 0x6c4819f3, d2: 0xc9b7, d3: 0x4260, d4: [0x81, 0x27, 0xc9, 0xf5, 0xbd, 0xe7, 0xf6, 0x8c] };
-const IID_WEBMSG_RECEIVED: Guid = Guid { d1: 0x57213f19, d2: 0x00e6, d3: 0x49fa, d4: [0x8e, 0x07, 0x89, 0x8e, 0xa0, 0x1e, 0xcb, 0xd2] };
-const IID_NAV_COMPLETED: Guid = Guid { d1: 0xd33a35bf, d2: 0x1c49, d3: 0x4f98, d4: [0x93, 0xab, 0x00, 0x6e, 0x05, 0x33, 0xfe, 0x1c] };
-const IID_NAV_STARTING: Guid = Guid { d1: 0x9adbe429, d2: 0xf36d, d3: 0x432b, d4: [0x9d, 0xdc, 0xf8, 0x88, 0x1f, 0xbd, 0x76, 0xe3] };
-const IID_PROCESS_FAILED: Guid = Guid { d1: 0x79e0aea4, d2: 0x990b, d3: 0x42d9, d4: [0xaa, 0x1d, 0x0f, 0xcc, 0x2e, 0x5b, 0xc7, 0xf1] };
 
 #[link(name = "advapi32")]
 extern "system" {
@@ -183,11 +162,6 @@ extern "system" {
     ) -> isize;
 }
 
-#[link(name = "ole32")]
-extern "system" {
-    fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> HRESULT;
-    fn CoTaskMemFree(ptr: *mut c_void);
-}
 
 #[link(name = "user32")]
 extern "system" {
@@ -195,6 +169,11 @@ extern "system" {
     fn SendMessageW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize;
     fn PostMessageW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn LoadImageW(hinst: HINSTANCE, lpszname: *const u16, utype: u32, cxdesired: i32, cydesired: i32, fu_load: u32) -> HANDLE;
+    fn SetProcessDpiAwarenessContext(ctx: *mut c_void) -> i32;
+    fn GetDpiForSystem() -> u32;
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn SetWindowPos(hwnd: HWND, after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
 }
 
 // mingw-w64 here ships no dwmapi import library, so resolve the call at
@@ -236,7 +215,7 @@ fn dbglog(msg: &str) {
     if !on {
         return;
     }
-    let path = std::env::temp_dir().join("dmc-netapp-debug.log");
+    let path = std::env::temp_dir().join("mochi-debug.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -246,360 +225,9 @@ fn dbglog(msg: &str) {
     }
 }
 
-// ---------- COM helpers ----------
-unsafe fn vtbl_call(this: *mut c_void, idx: usize) -> *const c_void {
-    let vtbl = *(this as *const *const c_void);
-    *((vtbl as *const *const c_void).add(idx))
-}
 
-// IUnknown::AddRef (vtable idx 1) on a raw COM pointer.
-unsafe fn add_ref_obj(obj: *mut c_void) -> u32 {
-    type F = unsafe extern "system" fn(*mut c_void) -> u32;
-    let f: F = std::mem::transmute(vtbl_call(obj, 1));
-    f(obj)
-}
-
-// All handler objects share the layout { vtbl, refs }: vtbl is one pointer,
-// so the AtomicU32 refcount always sits at offset 8.
-fn refs_of(this: *mut c_void) -> &'static std::sync::atomic::AtomicU32 {
-    unsafe { &*((this as *const u8).add(8) as *const std::sync::atomic::AtomicU32) }
-}
-unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-    refs_of(this).fetch_add(1, Ordering::SeqCst) + 1
-}
-unsafe extern "system" fn release(this: *mut c_void) -> u32 {
-    // Handlers are leaked for the process lifetime, so never free here —
-    // but report a truthful count (a constant 0 tells the loader the
-    // object died while it may still hold and call it).
-    refs_of(this).fetch_sub(1, Ordering::SeqCst).saturating_sub(1)
-}
-fn qi_for(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void, own_iid: &Guid) -> HRESULT {
-    unsafe {
-        if *riid == IID_UNKNOWN || *riid == *own_iid {
-            *ppv = this;
-            add_ref(this);
-            0
-        } else {
-            *ppv = std::ptr::null_mut();
-            E_NOINTERFACE
-        }
-    }
-}
-unsafe extern "system" fn qi_env(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_for(this, riid, ppv, &IID_ENV_COMPLETED)
-}
-unsafe extern "system" fn qi_ctrl(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_for(this, riid, ppv, &IID_CTRL_COMPLETED)
-}
-unsafe extern "system" fn qi_msg(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_for(this, riid, ppv, &IID_WEBMSG_RECEIVED)
-}
-unsafe extern "system" fn qi_nav(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_for(this, riid, ppv, &IID_NAV_COMPLETED)
-}
-unsafe extern "system" fn qi_navstart(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_for(this, riid, ppv, &IID_NAV_STARTING)
-}
-unsafe extern "system" fn qi_procfail(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_for(this, riid, ppv, &IID_PROCESS_FAILED)
-}
-unsafe extern "system" fn invoke_env(_this: *mut c_void, hr: HRESULT, env: *mut c_void) -> HRESULT {
-    dbglog(&format!("invoke_env hr={hr:#x} env_null={}", env.is_null()));
-    if hr == 0 && !env.is_null() {
-        // COM lifetime contract: the environment handed to this handler is
-        // borrowed for the callback only. Without our own AddRef the loader
-        // releases it right after return, tearing the browser down cleanly
-        // (~1s, no ProcessFailed, white window).
-        let refs = add_ref_obj(env);
-        dbglog(&format!("env AddRef refs={refs}"));
-        *ENV_PTR.lock().unwrap() = env as usize;
-        let hwnd = *HWND_MAIN.lock().unwrap();
-        let handler = leak_handler_ctrl();
-        // ICoreWebView2Environment::CreateCoreWebView2Controller (idx 3)
-        type F = unsafe extern "system" fn(*mut c_void, HWND, *mut c_void) -> HRESULT;
-        let f: F = std::mem::transmute(vtbl_call(env, 3));
-        f(env, hwnd as *mut c_void, handler);
-    }
-    S_OK
-}
-
-// Controller completed: Invoke(this, hr, controller)
-unsafe extern "system" fn invoke_ctrl(_this: *mut c_void, hr: HRESULT, ctrl: *mut c_void) -> HRESULT {
-    dbglog(&format!("invoke_ctrl hr={hr:#x} ctrl_null={}", ctrl.is_null()));
-    if hr == 0 && !ctrl.is_null() {
-        // Same COM lifetime contract as the environment: AddRef or the
-        // loader drops the controller after this callback and the browser
-        // shuts down gracefully behind our white window.
-        let refs = add_ref_obj(ctrl);
-        dbglog(&format!("ctrl AddRef refs={refs}"));
-        *CTRL_PTR.lock().unwrap() = ctrl as usize;
-        // put_IsVisible (idx 4) = TRUE explicitly
-        type FPutVis = unsafe extern "system" fn(*mut c_void, i32) -> HRESULT;
-        let put_vis: FPutVis = std::mem::transmute(vtbl_call(ctrl, 4));
-        let vhr = put_vis(ctrl, 1);
-        dbglog(&format!("put_IsVisible hr={vhr:#x}"));
-        // get_CoreWebView2 (idx 25)
-        type FGet = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
-        let get_f: FGet = std::mem::transmute(vtbl_call(ctrl, 25));
-        let mut webview: *mut c_void = std::ptr::null_mut();
-        let ghr = get_f(ctrl, &mut webview);
-        dbglog(&format!("get_CoreWebView2 hr={ghr:#x} wv_null={}", webview.is_null()));
-        if ghr == 0 && !webview.is_null() {
-            *WV_PTR.lock().unwrap() = webview as usize;
-            setup_webview(ctrl, webview);
-        }
-    }
-    S_OK
-}
-
-// WebMessageReceived: Invoke(this, sender(webview), args)
-unsafe extern "system" fn invoke_msg(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
-    if !args.is_null() {
-        // ICoreWebView2WebMessageReceivedEventArgs::TryGetWebMessageAsString (idx 5)
-        type FTry = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HRESULT;
-        let f: FTry = std::mem::transmute(vtbl_call(args, 5));
-        let mut pwstr: *mut u16 = std::ptr::null_mut();
-        if f(args, &mut pwstr) == 0 && !pwstr.is_null() {
-            let s = pwstr_to_string(pwstr);
-            dbglog(&format!("js_msg received len={} head={:.40}", s.len(), s));
-            CoTaskMemFree(pwstr as *mut c_void);
-            handle_js_command(&s);
-        }
-    }
-    S_OK
-}
-
-// NavigationCompleted: Invoke(this, sender(webview), args)
-unsafe extern "system" fn invoke_nav(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
-    if args.is_null() {
-        dbglog("nav_completed args NULL");
-        return S_OK;
-    }
-    // get_IsSuccess (idx 3), get_WebErrorStatus (idx 4)
-    type FGet = unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT;
-    let gf: FGet = std::mem::transmute(vtbl_call(args, 3));
-    let mut ok: i32 = 0;
-    gf(args, &mut ok);
-    let ef: FGet = std::mem::transmute(vtbl_call(args, 4));
-    let mut err: i32 = 0;
-    ef(args, &mut err);
-    dbglog(&format!("nav_completed isSuccess={ok} webErrorStatus={err}"));
-    S_OK
-}
-
-// NavigationStarting: Invoke(this, sender, args); args get_Uri (idx 3)
-unsafe extern "system" fn invoke_navstart(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
-    if args.is_null() {
-        dbglog("nav_starting args NULL");
-        return S_OK;
-    }
-    type FGetUri = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HRESULT;
-    let gf: FGetUri = std::mem::transmute(vtbl_call(args, 3));
-    let mut uri: *mut u16 = std::ptr::null_mut();
-    let hr = gf(args, &mut uri);
-    if hr == 0 && !uri.is_null() {
-        let s = pwstr_to_string(uri);
-        dbglog(&format!("nav_starting hr={hr:#x} uri={:.80}", &s[..s.len().min(80)]));
-        CoTaskMemFree(uri as *mut c_void);
-    } else {
-        dbglog(&format!("nav_starting hr={hr:#x} uri_null={}", uri.is_null()));
-    }
-    S_OK
-}
-
-// ProcessFailed: Invoke(this, sender, args); get_ProcessFailedKind (3),
-// get_Reason (4), get_ExitCode (5), get_ProcessDescription (6)
-unsafe extern "system" fn invoke_procfail(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
-    if args.is_null() {
-        dbglog("process_failed args NULL");
-        return S_OK;
-    }
-    type FGetI32 = unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT;
-    let mut kind: i32 = -1;
-    let mut reason: i32 = -1;
-    let mut exit_code: i32 = 0;
-    let kf: FGetI32 = std::mem::transmute(vtbl_call(args, 3));
-    kf(args, &mut kind);
-    let rf: FGetI32 = std::mem::transmute(vtbl_call(args, 4));
-    rf(args, &mut reason);
-    let xf: FGetI32 = std::mem::transmute(vtbl_call(args, 5));
-    xf(args, &mut exit_code);
-    type FGetUri = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HRESULT;
-    let df: FGetUri = std::mem::transmute(vtbl_call(args, 6));
-    let mut desc: *mut u16 = std::ptr::null_mut();
-    df(args, &mut desc);
-    let dstr = if desc.is_null() {
-        String::from("(null)")
-    } else {
-        let s = pwstr_to_string(desc);
-        CoTaskMemFree(desc as *mut c_void);
-        s
-    };
-    dbglog(&format!("PROCESS_FAILED kind={kind} reason={reason} exitCode={exit_code:#x} desc={:.120}", &dstr[..dstr.len().min(120)]));
-    S_OK
-}
-
-#[repr(C)]
-struct EnvVtbl {
-    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
-    addref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-    invoke: unsafe extern "system" fn(*mut c_void, HRESULT, *mut c_void) -> HRESULT,
-}
-#[repr(C)]
-struct CtrlVtbl {
-    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
-    addref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-    invoke: unsafe extern "system" fn(*mut c_void, HRESULT, *mut c_void) -> HRESULT,
-}
-#[repr(C)]
-struct MsgVtbl {
-    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
-    addref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-    invoke: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
-}
-#[repr(C)]
-struct EnvHandler {
-    vtbl: *const EnvVtbl,
-    refs: std::sync::atomic::AtomicU32,
-}
-#[repr(C)]
-struct CtrlHandler {
-    vtbl: *const CtrlVtbl,
-    refs: std::sync::atomic::AtomicU32,
-}
-#[repr(C)]
-struct MsgHandler {
-    vtbl: *const MsgVtbl,
-    refs: std::sync::atomic::AtomicU32,
-}
-
-static ENV_VTBL: EnvVtbl = EnvVtbl { qi: qi_env, addref: add_ref, release, invoke: invoke_env };
-static CTRL_VTBL: CtrlVtbl = CtrlVtbl { qi: qi_ctrl, addref: add_ref, release, invoke: invoke_ctrl };
-static MSG_VTBL: MsgVtbl = MsgVtbl { qi: qi_msg, addref: add_ref, release, invoke: invoke_msg };
-static NAV_VTBL: MsgVtbl = MsgVtbl { qi: qi_nav, addref: add_ref, release, invoke: invoke_nav };
-static NAVSTART_VTBL: MsgVtbl = MsgVtbl { qi: qi_navstart, addref: add_ref, release, invoke: invoke_navstart };
-static PROCFAIL_VTBL: MsgVtbl = MsgVtbl { qi: qi_procfail, addref: add_ref, release, invoke: invoke_procfail };
-
-static ENV_PTR: Mutex<usize> = Mutex::new(0);
-static CTRL_PTR: Mutex<usize> = Mutex::new(0);
-static WV_PTR: Mutex<usize> = Mutex::new(0);
 static HWND_MAIN: Mutex<usize> = Mutex::new(0);
 
-fn leak_handler_env() -> *mut c_void {
-    Box::leak(Box::new(EnvHandler { vtbl: &ENV_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut EnvHandler as *mut c_void
-}
-fn leak_handler_ctrl() -> *mut c_void {
-    Box::leak(Box::new(CtrlHandler { vtbl: &CTRL_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut CtrlHandler as *mut c_void
-}
-fn leak_handler_msg() -> *mut c_void {
-    Box::leak(Box::new(MsgHandler { vtbl: &MSG_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut MsgHandler as *mut c_void
-}
-fn leak_handler_nav() -> *mut c_void {
-    Box::leak(Box::new(MsgHandler { vtbl: &NAV_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut MsgHandler as *mut c_void
-}
-fn leak_handler_navstart() -> *mut c_void {
-    Box::leak(Box::new(MsgHandler { vtbl: &NAVSTART_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut MsgHandler as *mut c_void
-}
-fn leak_handler_procfail() -> *mut c_void {
-    Box::leak(Box::new(MsgHandler { vtbl: &PROCFAIL_VTBL, refs: std::sync::atomic::AtomicU32::new(1) })) as *mut MsgHandler as *mut c_void
-}
-
-fn pwstr_to_string(p: *const u16) -> String {
-    let mut units = Vec::new();
-    let mut i = 0usize;
-    loop {
-        let c = unsafe { *p.add(i) };
-        if c == 0 {
-            break;
-        }
-        units.push(c);
-        i += 1;
-        if i > 1_000_000 {
-            break;
-        }
-    }
-    String::from_utf16_lossy(&units)
-}
-
-fn set_bounds(ctrl: *mut c_void) {
-    let hwnd = *HWND_MAIN.lock().unwrap() as HWND;
-    let mut r = RECT::default();
-    unsafe {
-        GetClientRect(hwnd, &mut r);
-        // ICoreWebView2Controller::put_Bounds (idx 6)
-        type F = unsafe extern "system" fn(*mut c_void, RECT) -> HRESULT;
-        let f: F = std::mem::transmute(vtbl_call(ctrl, 6));
-        let hr = f(ctrl, r);
-        dbglog(&format!("set_bounds rect={}x{}@{},{} hr={hr:#x}", r.right - r.left, r.bottom - r.top, r.left, r.top));
-    }
-}
-
-fn setup_webview(ctrl: *mut c_void, webview: *mut c_void) {
-    unsafe {
-        set_bounds(ctrl);
-        // get_Settings (idx 3)
-        type FGet = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
-        let get_f: FGet = std::mem::transmute(vtbl_call(webview, 3));
-        let mut settings: *mut c_void = std::ptr::null_mut();
-        let shr = get_f(webview, &mut settings);
-        dbglog(&format!("get_Settings hr={shr:#x} settings_null={}", settings.is_null()));
-        if shr == 0 && !settings.is_null() {
-            // put_IsWebMessageEnabled (idx 6) = TRUE
-            type FPut = unsafe extern "system" fn(*mut c_void, i32) -> HRESULT;
-            let put_enable: FPut = std::mem::transmute(vtbl_call(settings, 6));
-            let ehr = put_enable(settings, 1);
-            dbglog(&format!("put_IsWebMessageEnabled hr={ehr:#x}"));
-            // put_IsZoomControlEnabled (idx 18) = FALSE
-            let put_zoom: FPut = std::mem::transmute(vtbl_call(settings, 18));
-            let zhr = put_zoom(settings, 0);
-            dbglog(&format!("put_IsZoomControlEnabled hr={zhr:#x}"));
-        }
-        // add_WebMessageReceived (idx 34)
-        type FAdd = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HRESULT;
-        let add_f: FAdd = std::mem::transmute(vtbl_call(webview, 34));
-        let mut token: i64 = 0;
-        let ahr = add_f(webview, leak_handler_msg(), &mut token);
-        dbglog(&format!("add_WebMessageReceived hr={ahr:#x}"));
-        // add_NavigationCompleted (idx 15)
-        let add_nav_f: FAdd = std::mem::transmute(vtbl_call(webview, 15));
-        let mut ntoken: i64 = 0;
-        let navhr = add_nav_f(webview, leak_handler_nav(), &mut ntoken);
-        dbglog(&format!("add_NavigationCompleted hr={navhr:#x}"));
-        // add_NavigationStarting (idx 7)
-        let add_ns_f: FAdd = std::mem::transmute(vtbl_call(webview, 7));
-        let mut nstoken: i64 = 0;
-        let nshr = add_ns_f(webview, leak_handler_navstart(), &mut nstoken);
-        dbglog(&format!("add_NavigationStarting hr={nshr:#x}"));
-        // add_ProcessFailed (idx 25)
-        let add_pf_f: FAdd = std::mem::transmute(vtbl_call(webview, 25));
-        let mut pftoken: i64 = 0;
-        let pfhr = add_pf_f(webview, leak_handler_procfail(), &mut pftoken);
-        dbglog(&format!("add_ProcessFailed hr={pfhr:#x}"));
-        // NavigateToString (idx 6)
-        type FNav = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
-        let nav_f: FNav = std::mem::transmute(vtbl_call(webview, 6));
-        let html = wide(HTML);
-        let nhr = nav_f(webview, html.as_ptr());
-        dbglog(&format!("NavigateToString hr={nhr:#x} html_chars={}", HTML.len()));
-    }
-}
-
-fn post_to_js(text: &str) {
-    let wv = *WV_PTR.lock().unwrap();
-    if wv == 0 {
-        return;
-    }
-    unsafe {
-        // ICoreWebView2::PostWebMessageAsString (idx 33)
-        type F = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
-        let f: F = std::mem::transmute(vtbl_call(wv as *mut c_void, 33));
-        let w = wide(text);
-        f(wv as *mut c_void, w.as_ptr());
-    }
-}
 
 // ---------- app state / messaging ----------
 enum Msg {
@@ -621,7 +249,665 @@ struct Status {
 static TX: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static BUSY_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
-static CHILD_PID: Mutex<Option<u32>> = Mutex::new(None);
+
+// ---------- native Win32 GUI (v2: custom-painted, zero crates) ----------
+// One frameless window, everything owner-drawn with GDI: komo maroon
+// palette, pixel cat, health pill, six status tiles, action buttons, and a
+// streaming activity pane. No WebView2, no JS bridge - the Msg channel feeds
+// UI_STATE directly, so a click can never vanish silently.
+
+type HDC = *mut c_void;
+type HGDIOBJ = *mut c_void;
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: HDC,
+    f_erase: i32,
+    rc_paint: RECT,
+    f_restore: i32,
+    f_inc_update: i32,
+    reserved: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn BeginPaint(hwnd: HWND, ps: *mut PaintStruct) -> HDC;
+    fn EndPaint(hwnd: HWND, ps: *const PaintStruct) -> i32;
+    fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike_out: u32,
+        charset: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face: *const u16,
+    ) -> HGDIOBJ;
+    fn CreateSolidBrush(color: u32) -> HGDIOBJ;
+    fn CreatePen(style: u32, width: i32, color: u32) -> HGDIOBJ;
+    fn GetStockObject(index: i32) -> HGDIOBJ;
+    fn DeleteObject(obj: HGDIOBJ) -> i32;
+    fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
+    fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    fn SetTextColor(hdc: HDC, color: u32) -> u32;
+    fn FillRect(hdc: HDC, rect: *const RECT, brush: HGDIOBJ) -> i32;
+    fn RoundRect(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, ew: i32, eh: i32) -> i32;
+    fn Ellipse(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32) -> i32;
+    fn Arc(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, x4: i32, y4: i32) -> i32;
+    fn DrawTextW(hdc: HDC, text: *const u16, len: i32, rect: *mut RECT, format: u32) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(time: *mut SystemTime);
+}
+
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+
+// komo palette (same values as the retired ui.html :root).
+const C_BG: u32 = rgb(0x33, 0x20, 0x25);
+const C_PANEL: u32 = rgb(0x3b, 0x26, 0x2c);
+const C_PANEL2: u32 = rgb(0x2c, 0x1b, 0x20);
+const C_TILE: u32 = rgb(0x38, 0x25, 0x2b);
+const C_PLAIN: u32 = rgb(0xf3, 0xe7, 0xe9);
+const C_MUTED: u32 = rgb(0xab, 0x90, 0x98);
+const C_FAINT: u32 = rgb(0x7e, 0x66, 0x6c);
+const C_CORAL: u32 = rgb(0xf0, 0x8f, 0x8f);
+const C_CORAL_DIM: u32 = rgb(0xb0, 0x71, 0x71);
+const C_GREEN: u32 = rgb(0x93, 0xd3, 0xa9);
+const C_GREEN_TXT: u32 = rgb(0xa9, 0xd9, 0xba);
+const C_RED_TXT: u32 = rgb(0xec, 0xab, 0xab);
+const C_BAD_DOT: u32 = rgb(0xe2, 0x82, 0x82);
+const C_LINE: u32 = rgb(0x4a, 0x36, 0x3d);
+const C_LINE2: u32 = rgb(0x57, 0x42, 0x49);
+const C_BTN_TXT: u32 = rgb(0xe9, 0xc9, 0xcd);
+const C_BTN_DIM: u32 = rgb(0x8a, 0x70, 0x76);
+const C_LOG: u32 = rgb(0xc9, 0xb4, 0xb8);
+const C_LOG_OK: u32 = rgb(0x9f, 0xd8, 0xb1);
+const C_LOG_FAIL: u32 = rgb(0xee, 0x9b, 0x9b);
+
+const DT_LEFT: u32 = 0x0000;
+const DT_CENTER: u32 = 0x0001;
+const DT_RIGHT: u32 = 0x0002;
+const DT_VCENTER: u32 = 0x0004;
+const DT_WORDBREAK: u32 = 0x0010;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_NOPREFIX: u32 = 0x0800;
+const DT_END_ELLIPSIS: u32 = 0x8000;
+const TRANSPARENT_BK: i32 = 1;
+const NULL_BRUSH: i32 = 5;
+
+const WIN_W: i32 = 434;
+const WIN_H: i32 = 690;
+
+
+const R_HIDE: RECT = RECT { left: 346, top: 8, right: 378, bottom: 30 };
+const R_END: RECT = RECT { left: 382, top: 8, right: 408, bottom: 30 };
+
+// Action buttons: (label, command, rect). Indices 0..5 are actions;
+// hide/end use R_HIDE/R_END and are not in this list.
+const ACTIONS: [(&str, &str, RECT); 6] = [
+    ("fix ports", "fixports", RECT { left: 18, top: 358, right: 113, bottom: 384 }),
+    ("fix dns", "fixdns", RECT { left: 119, top: 358, right: 214, bottom: 384 }),
+    ("watcher", "watcher", RECT { left: 220, top: 358, right: 315, bottom: 384 }),
+    ("ddns", "ddns", RECT { left: 321, top: 358, right: 416, bottom: 384 }),
+    ("revert dns", "revert", RECT { left: 18, top: 390, right: 113, bottom: 416 }),
+    ("refresh", "refresh", RECT { left: 119, top: 390, right: 214, bottom: 416 }),
+];
+
+struct UiState {
+    lines: Vec<String>,
+    busy: bool,
+    status: Status,
+    checked: String,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    tick: u64,
+    scale: i32,
+}
+
+static UI_STATE: Mutex<UiState> = Mutex::new(UiState {
+    lines: Vec::new(),
+    busy: false,
+    status: Status {
+        lan: String::new(),
+        wsl: String::new(),
+        dns: String::new(),
+        nrpt: String::new(),
+        dmc: String::new(),
+        portproxy_ok: false,
+    },
+    checked: String::new(),
+    hover: None,
+    pressed: None,
+    tick: 0,
+    scale: 100,
+});
+
+// Layout is authored at 100% (434x690). Everything drawn or hit-tested is
+// multiplied by the DPI scale percent so the window stays crisp and
+// correctly proportioned on scaled displays.
+fn sc(v: i32, s: i32) -> i32 {
+    ((v as i64 * s as i64 + 50) / 100) as i32
+}
+
+fn sc_rect(r: RECT, s: i32) -> RECT {
+    RECT {
+        left: sc(r.left, s),
+        top: sc(r.top, s),
+        right: sc(r.right, s),
+        bottom: sc(r.bottom, s),
+    }
+}
+
+fn ui_scale() -> i32 {
+    let s = UI_STATE.lock().unwrap().scale;
+    if s <= 0 { 100 } else { s }
+}
+
+fn local_hms() -> String {
+    let mut t = SystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
+}
+
+fn ui_invalidate() {
+    let hwnd = *HWND_MAIN.lock().unwrap() as HWND;
+    if !hwnd.is_null() {
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+    }
+}
+
+fn set_ui_busy(busy: bool) {
+    UI_STATE.lock().unwrap().busy = busy;
+    ui_invalidate();
+}
+
+fn ui_append_log(line: String) {
+    let mut st = UI_STATE.lock().unwrap();
+    st.lines.push(line);
+    if st.lines.len() > 600 {
+        let drop = st.lines.len() - 600;
+        st.lines.drain(0..drop);
+    }
+    drop(st);
+    ui_invalidate();
+}
+
+fn in_rect(x: i32, y: i32, r: &RECT) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+// Hit test: 0..5 actions, 6 = hide, 7 = end, None = drag area.
+// Mouse coordinates arrive physical (DPI-aware); convert to logical first.
+fn hit_test(x: i32, y: i32) -> Option<usize> {
+    let s = ui_scale();
+    let x = x * 100 / s;
+    let y = y * 100 / s;
+    for (i, (_, _, r)) in ACTIONS.iter().enumerate() {
+        if in_rect(x, y, r) {
+            return Some(i);
+        }
+    }
+    if in_rect(x, y, &R_HIDE) {
+        return Some(6);
+    }
+    if in_rect(x, y, &R_END) {
+        return Some(7);
+    }
+    None
+}
+
+fn make_font(size: i32, weight: i32, face: &str) -> HGDIOBJ {
+    let f = wide(face);
+    unsafe {
+        CreateFontW(
+            -size, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr(),
+        )
+    }
+}
+
+struct Painter {
+    hdc: HDC,
+    s: i32,
+}
+
+impl Painter {
+    fn fill(&self, r: RECT, color: u32) {
+        unsafe {
+            let b = CreateSolidBrush(color);
+            FillRect(self.hdc, &sc_rect(r, self.s), b);
+            DeleteObject(b);
+        }
+    }
+
+    fn round_fill(&self, r: RECT, radius: i32, color: u32) {
+        let r = sc_rect(r, self.s);
+        let rad = sc(radius, self.s) * 2;
+        unsafe {
+            let b = CreateSolidBrush(color);
+            let old = SelectObject(self.hdc, b);
+            RoundRect(self.hdc, r.left, r.top, r.right - 1, r.bottom - 1, rad, rad);
+            SelectObject(self.hdc, old);
+            DeleteObject(b);
+        }
+    }
+
+    fn round_outline(&self, r: RECT, radius: i32, color: u32) {
+        let r = sc_rect(r, self.s);
+        let rad = sc(radius, self.s) * 2;
+        unsafe {
+            let pen = CreatePen(0, sc(1, self.s).max(1), color);
+            let old_pen = SelectObject(self.hdc, pen);
+            let old_brush = SelectObject(self.hdc, GetStockObject(NULL_BRUSH));
+            RoundRect(self.hdc, r.left, r.top, r.right - 1, r.bottom - 1, rad, rad);
+            SelectObject(self.hdc, old_brush);
+            SelectObject(self.hdc, old_pen);
+            DeleteObject(pen);
+        }
+    }
+
+    fn text(&self, s: &str, r: RECT, font: HGDIOBJ, color: u32, format: u32) {
+        unsafe {
+            let w = wide(s);
+            let mut rect = sc_rect(r, self.s);
+            let old = SelectObject(self.hdc, font);
+            SetBkMode(self.hdc, TRANSPARENT_BK);
+            SetTextColor(self.hdc, color);
+            DrawTextW(self.hdc, w.as_ptr(), w.len() as i32 - 1, &mut rect, format);
+            SelectObject(self.hdc, old);
+        }
+    }
+
+    fn dot(&self, cx: i32, cy: i32, radius: i32, color: u32) {
+        let cx = sc(cx, self.s);
+        let cy = sc(cy, self.s);
+        let radius = sc(radius, self.s).max(1);
+        unsafe {
+            let b = CreateSolidBrush(color);
+            let old = SelectObject(self.hdc, b);
+            Ellipse(self.hdc, cx - radius, cy - radius, cx + radius, cy + radius);
+            SelectObject(self.hdc, old);
+            DeleteObject(b);
+        }
+    }
+
+    // Pixel cat from the v1 SVG (16x16 viewBox), scaled to `size` px.
+    fn pixel_cat(&self, cx: i32, top: i32, size: i32, unit: i32) {
+        let cx = sc(cx, self.s);
+        let top = sc(top, self.s);
+        let size = sc(size, self.s);
+        let unit = sc(unit, self.s).max(1);
+        let plain: [(i32, i32, i32, i32); 6] = [
+            (3, 4, 10, 8),
+            (3, 3, 2, 1),
+            (11, 3, 2, 1),
+            (2, 5, 1, 3),
+            (13, 5, 1, 3),
+            (4, 12, 8, 1),
+        ];
+        let dark: [(i32, i32, i32, i32); 3] = [(5, 7, 1, 1), (10, 7, 1, 1), (7, 9, 2, 1)];
+        let coral: [(i32, i32, i32, i32); 2] = [(4, 9, 1, 1), (11, 9, 1, 1)];
+        let x0 = cx - size / 2;
+        let draw = |rects: &[(i32, i32, i32, i32)], color: u32| {
+            for (x, y, w, h) in rects {
+                self.fill(
+                    RECT {
+                        left: x0 + x * unit,
+                        top: top + y * unit,
+                        right: x0 + (x + w) * unit,
+                        bottom: top + (y + h) * unit,
+                    },
+                    color,
+                );
+            }
+        };
+        draw(&plain, C_PLAIN);
+        draw(&dark, C_BG);
+        draw(&coral, C_CORAL);
+        let _ = size;
+    }
+}
+
+fn tile_values(st: &Status) -> [(&'static str, String, bool); 6] {
+    let dns_ok = !st.wsl.is_empty() && st.dns.split(',').any(|s| s.trim() == st.wsl);
+    let nrpt_ok = !st.wsl.is_empty() && st.nrpt.split(',').any(|s| s.trim() == st.wsl);
+    [
+        ("LAN IP", if st.lan.is_empty() { "(none)".into() } else { st.lan.clone() }, !st.lan.is_empty()),
+        ("WSL IP", if st.wsl.is_empty() { "(not running)".into() } else { st.wsl.clone() }, !st.wsl.is_empty()),
+        ("ADAPTER DNS", if st.dns.is_empty() { "(DHCP)".into() } else { st.dns.clone() }, dns_ok),
+        ("NRPT \".\"", if st.nrpt.is_empty() { "(not set)".into() } else { st.nrpt.clone() }, nrpt_ok),
+        ("PORTPROXY 443", if st.portproxy_ok { "present".into() } else { "missing".into() }, st.portproxy_ok),
+        ("home.example.com", if st.dmc.is_empty() { "(unresolved)".into() } else { st.dmc.clone() }, !st.lan.is_empty() && st.dmc == st.lan),
+    ]
+}
+
+fn log_color(line: &str) -> u32 {
+    if line.contains("[OK]") || line.contains("=== Done (OK") {
+        C_LOG_OK
+    } else if line.contains("[FAIL]") || line.contains("FAIL") || line.contains("FAILED") {
+        C_LOG_FAIL
+    } else if line.contains("===") {
+        C_PLAIN
+    } else {
+        C_LOG
+    }
+}
+
+fn paint_window(hwnd: HWND) {
+    let (status, lines, busy, checked, hover, pressed, tick, scale) = {
+        let st = UI_STATE.lock().unwrap();
+        (
+            st.status.clone(),
+            st.lines.clone(),
+            st.busy,
+            st.checked.clone(),
+            st.hover,
+            st.pressed,
+            st.tick,
+            if st.scale <= 0 { 100 } else { st.scale },
+        )
+    };
+
+    unsafe {
+        let mut ps = PaintStruct {
+            hdc: std::ptr::null_mut(),
+            f_erase: 0,
+            rc_paint: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            f_restore: 0,
+            f_inc_update: 0,
+            reserved: [0; 32],
+        };
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let p = Painter { hdc, s: scale };
+        let fs = |b: i32| sc(b, scale).max(1);
+
+        let f_brand = make_font(fs(10), 600, "Segoe UI");
+        let f_title = make_font(fs(22), 300, "Segoe UI");
+        let f_sub = make_font(fs(11), 400, "Segoe UI");
+        let f_label = make_font(fs(10), 600, "Segoe UI");
+        let f_value = make_font(fs(12), 400, "Consolas");
+        let f_button = make_font(fs(11), 400, "Segoe UI");
+        let f_log = make_font(fs(11), 400, "Consolas");
+        let f_small = make_font(fs(9), 600, "Segoe UI");
+        let f_url = make_font(fs(10), 400, "Segoe UI");
+
+        // Background.
+        p.fill(
+            RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H },
+            C_BG,
+        );
+
+        // Topbar: brand left, hide/end right.
+        p.text(
+            "mochi",
+            RECT { left: 18, top: 8, right: 200, bottom: 30 },
+            f_brand,
+            C_MUTED,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        for (idx, (label, r)) in [("hide", R_HIDE), ("end", R_END)].iter().enumerate() {
+            let hit = if idx == 0 { 6 } else { 7 };
+            let col = if hover == Some(hit) { C_CORAL } else { C_CORAL_DIM };
+            p.text(
+                label,
+                *r,
+                f_small,
+                col,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // Cat, title, sub.
+        p.pixel_cat(WIN_W / 2, 38, 64, 4);
+        p.text(
+            "Mochi",
+            RECT { left: 18, top: 104, right: 416, bottom: 130 },
+            f_title,
+            C_PLAIN,
+            DT_CENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let sub = if checked.is_empty() {
+            "network keeper".to_string()
+        } else {
+            format!("network keeper  .  {checked}")
+        };
+        p.text(
+            &sub,
+            RECT { left: 18, top: 132, right: 416, bottom: 148 },
+            f_sub,
+            C_FAINT,
+            DT_CENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        // Health pill.
+        let tiles = tile_values(&status);
+        let bad = tiles.iter().filter(|t| !t.2).count();
+        let (health_text, health_col, health_border) = if checked.is_empty() {
+            ("checking".to_string(), C_FAINT, C_LINE2)
+        } else if bad == 0 {
+            ("all nominal".to_string(), C_GREEN_TXT, C_GREEN)
+        } else {
+            (format!("{bad} check(s) failing"), C_RED_TXT, C_CORAL)
+        };
+        let pill = RECT { left: 157, top: 154, right: 277, bottom: 174 };
+        p.round_fill(pill, 10, C_PANEL2);
+        p.round_outline(pill, 10, health_border);
+        p.dot(172, 164, 3, health_col);
+        p.text(
+            &health_text,
+            RECT { left: 182, top: 154, right: 277, bottom: 174 },
+            f_small,
+            health_col,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        // Status tiles (2 cols x 3 rows).
+        for (i, (label, value, ok)) in tiles.iter().enumerate() {
+            let col = i % 2;
+            let row = i / 2;
+            let x = (18 + col * 202) as i32;
+            let y = (186 + row * 55) as i32;
+            let r = RECT { left: x, top: y, right: x + 195, bottom: y + 48 };
+            p.round_fill(r, 9, C_TILE);
+            p.round_outline(r, 9, C_LINE);
+            p.dot(r.right - 12, r.top + 12, 3, if *ok { C_GREEN } else { C_BAD_DOT });
+            p.text(
+                label,
+                RECT { left: x + 10, top: y + 7, right: r.right - 10, bottom: y + 20 },
+                f_label,
+                C_FAINT,
+                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let (vcol, vfont) = if value.starts_with('(') {
+                (C_FAINT, f_sub)
+            } else {
+                (C_PLAIN, f_value)
+            };
+            p.text(
+                value,
+                RECT { left: x + 10, top: y + 22, right: r.right - 10, bottom: r.bottom - 6 },
+                vfont,
+                vcol,
+                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+
+        // Action buttons.
+        for (i, (label, _cmd, r)) in ACTIONS.iter().enumerate() {
+            let is_hover = hover == Some(i);
+            let is_pressed = pressed == Some(i);
+            let border = if busy {
+                C_LINE
+            } else if is_pressed || is_hover {
+                C_CORAL
+            } else {
+                C_LINE2
+            };
+            let bg = if !busy && is_hover {
+                rgb(0x41, 0x28, 0x2e)
+            } else if is_pressed {
+                C_PANEL
+            } else {
+                C_BG
+            };
+            p.round_fill(*r, 7, bg);
+            p.round_outline(*r, 7, border);
+            let danger = *label == "revert dns";
+            let col = if busy {
+                C_BTN_DIM
+            } else if danger {
+                C_CORAL
+            } else {
+                C_BTN_TXT
+            };
+            p.text(
+                label,
+                *r,
+                f_button,
+                col,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // Activity pane.
+        let log_r = RECT { left: 18, top: 428, right: 416, bottom: 650 };
+        p.round_fill(log_r, 10, C_PANEL2);
+        p.round_outline(log_r, 10, C_LINE);
+        p.text(
+            "ACTIVITY",
+            RECT { left: 30, top: 428, right: 200, bottom: 452 },
+            f_small,
+            C_FAINT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let state_txt = if busy { "running" } else { "idle" };
+        let state_col = if busy { C_CORAL } else { C_FAINT };
+        p.text(
+            state_txt,
+            RECT { left: 300, top: 428, right: (if busy { 392 } else { 404 }), bottom: 452 },
+            f_small,
+            state_col,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        if busy {
+            // Spinner: rotating arc, 8 steps.
+            let cx = sc(404, scale);
+            let cy = sc(440, scale);
+            let half = sc(5, scale).max(1);
+            let rad = sc(10, scale).max(1);
+            let start = ((tick % 8) as f64) * std::f64::consts::FRAC_PI_4;
+            let a1 = start;
+            let a2 = start + std::f64::consts::PI * 1.5;
+            let x = |a: f64| cx + (rad as f64 * a.cos()) as i32;
+            let y = |a: f64| cy + (rad as f64 * a.sin()) as i32;
+            let pen = CreatePen(0, sc(2, scale).max(1), C_CORAL);
+            let old_pen = SelectObject(hdc, pen);
+            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Arc(hdc, cx - half, cy - half, cx + half, cy + half, x(a1), y(a1), x(a2), y(a2));
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            DeleteObject(pen);
+        }
+
+        // Log lines (last ones that fit).
+        let area_top = 456;
+        let line_h = 17;
+        let max_lines = ((648 - area_top) / line_h) as usize;
+        let visible: Vec<&String> = lines.iter().rev().take(max_lines).collect();
+        for (i, line) in visible.iter().rev().enumerate() {
+            let short: String = if line.chars().count() > 56 {
+                let t: String = line.chars().take(55).collect();
+                format!("{t}..")
+            } else {
+                (*line).clone()
+            };
+            p.text(
+                &short,
+                RECT {
+                    left: 30,
+                    top: area_top + (i as i32) * line_h,
+                    right: 404,
+                    bottom: area_top + (i as i32 + 1) * line_h,
+                },
+                f_log,
+                log_color(line),
+                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        if lines.is_empty() {
+            p.text(
+                "(no activity yet - pick an action above)",
+                RECT { left: 30, top: area_top, right: 404, bottom: area_top + line_h },
+                f_log,
+                C_FAINT,
+                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // Footer.
+        p.text(
+            "mochi",
+            RECT { left: 18, top: 660, right: 200, bottom: 678 },
+            f_small,
+            C_FAINT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        p.text(
+            "auto-refresh 15s",
+            RECT { left: 216, top: 660, right: 416, bottom: 678 },
+            f_small,
+            C_FAINT,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        for f in [f_brand, f_title, f_sub, f_label, f_value, f_button, f_log, f_small, f_url] {
+            DeleteObject(f);
+        }
+        EndPaint(hwnd, &ps);
+    }
+}
+
+const WM_DPICHANGED: u32 = 0x02E0;
+const WM_PAINT: u32 = 0x000F;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_MOUSEMOVE: u32 = 0x0200;
 
 // External tools (wsl.exe in particular) can wedge and never exit. Run each
 // one on a helper thread with a hard deadline so a stuck tool can never freeze
@@ -683,14 +969,8 @@ fn clean_ip_token(raw: &str) -> String {
 fn load_status() -> Status {
     dbglog("load_status start");
     let mut st = Status::default();
-    // primary LAN IPv4 via UDP socket (no packets leave the host)
-    let lan_ip = UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| {
-            s.connect("8.8.8.8:80")?;
-            s.local_addr()
-        })
-        .map(|a| a.ip().to_string())
-        .unwrap_or_default();
+    // primary LAN IPv4 (UDP probe, ipconfig fallback when offline)
+    let lan_ip = primary_lan_ip();
     st.lan = lan_ip.clone();
     st.dns = adapter_dns_for(&lan_ip);
     dbglog("load_status after adapter_dns_for");
@@ -972,18 +1252,6 @@ fn refresh_status() {
     });
 }
 
-fn kill_child() {
-    if let Some(pid) = CHILD_PID.lock().unwrap().take() {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-}
-
 // ---- native portproxy repair (no PowerShell) -------------------------------
 // Mirrors Repair-DmcPortProxy.ps1 -Mode PortProxy: the six managed forwards
 // live on the primary LAN IPv4 and point at the WSL guest; stale legacy ports
@@ -1080,13 +1348,68 @@ fn port_open(ip: &str, port: u16) -> bool {
 }
 
 fn primary_lan_ip() -> String {
-    UdpSocket::bind("0.0.0.0:0")
+    // Fast path: UDP-connect picks the egress adapter Windows would use.
+    // Works with no route to the internet? No — with no Wi-Fi/Ethernet link
+    // the connect fails, so fall back to reading the configured IPv4 off the
+    // physical adapter via ipconfig. That keeps status + repairs usable
+    // offline (the "not connected to any wifi" failure).
+    let via_udp = UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| {
             s.connect("8.8.8.8:80")?;
             s.local_addr()
         })
         .map(|a| a.ip().to_string())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if usable_ipv4(&via_udp) {
+        return via_udp;
+    }
+    fallback_lan_ip_from_ipconfig()
+}
+
+// Pick the first usable IPv4 belonging to a physical adapter. Physical =
+// `netsh interface show interface` type "Dedicated" (Wi-Fi/Ethernet);
+// virtual switches (WSL/Hyper-V/VMware/Tailscale) report Internal/Loopback.
+// Two passes: physical adapters first, then any adapter except known
+// virtual ones, so a netsh failure still yields an answer.
+fn fallback_lan_ip_from_ipconfig() -> String {
+    let blocks = ipconfig_blocks();
+    let physical = physical_adapters();
+    let first_usable = |want_physical: bool| -> String {
+        for (header, body) in &blocks {
+            let alias = alias_from_header(header);
+            let is_physical = physical.iter().any(|p| p.eq_ignore_ascii_case(&alias));
+            if want_physical {
+                if !physical.is_empty() && !is_physical {
+                    continue;
+                }
+                if physical.is_empty() {
+                    // No netsh answer: skip obviously virtual adapters.
+                    let a = alias.to_lowercase();
+                    if a.contains("wsl")
+                        || a.contains("hyper-v")
+                        || a.contains("vmware")
+                        || a.contains("virtualbox")
+                        || a.contains("docker")
+                        || a.contains("tailscale")
+                    {
+                        continue;
+                    }
+                }
+            } else if is_physical {
+                continue; // already covered by the first pass when list known
+            }
+            let (ips, _) = adapter_ips_and_dns(body);
+            if let Some(ip) = ips.into_iter().find(|ip| usable_ipv4(ip)) {
+                return ip;
+            }
+        }
+        String::new()
+    };
+    let ip = first_usable(true);
+    if !ip.is_empty() {
+        return ip;
+    }
+    first_usable(false)
 }
 
 fn managed_connect_port(lport: u16) -> u16 {
@@ -2766,15 +3089,14 @@ fn begin_action(label: &str) -> Option<Sender<Msg>> {
             .unwrap_or(0);
         if let Some(tx) = TX.lock().unwrap().as_ref() {
             let _ = tx.send(Msg::Log(format!(
-                "[WARN] {label} ignored - another action is still running ({waited}s). \
-                 Wait for it to finish, or close and reopen the app if it looks stuck."
+                "[WARN] {label} ignored - still running ({waited}s)"
             )));
         }
         return None;
     }
     *BUSY_SINCE.lock().unwrap() = Some(Instant::now());
     let tx = TX.lock().unwrap().as_ref().expect("tx set").clone();
-    post_to_js("BUSY|1");
+    set_ui_busy(true);
     let _ = tx.send(Msg::Log(format!("=== {label} ===")));
     Some(tx)
 }
@@ -2814,17 +3136,16 @@ fn run_action(
     });
 }
 
-fn handle_js_command(cmd: &str) {
+fn handle_command(cmd: &str) {
     let cmd = cmd.trim().trim_matches('"');
-    // Actions that touch portproxy/DNS/registry need admin. When the window is
-    // not elevated, the .ps1 helpers would relaunch themselves through a
-    // visible PowerShell/UAC prompt, so refuse up front instead.
+    // Actions that touch portproxy/DNS/registry need admin. When the window
+    // is not elevated, refuse up front instead of failing obscurely.
     let needs_admin = matches!(cmd, "fixports" | "fixdns" | "watcher" | "ddns" | "revert");
     if needs_admin && !is_admin() {
         let tx = TX.lock().unwrap().as_ref().cloned();
         if let Some(tx) = tx {
             let _ = tx.send(Msg::Log(
-                "[FAIL] this window is not elevated - close it and rerun dmc-netapp.exe (accept the UAC prompt)"
+                "[FAIL] not elevated - rerun as administrator"
                     .to_string(),
             ));
         }
@@ -2837,7 +3158,6 @@ fn handle_js_command(cmd: &str) {
         "ddns" => start_native_ddns(),
         "revert" => start_native_revertdns(),
         "refresh" | "ready" => refresh_status(),
-        "kill" => kill_child(),
         // Frameless shell controls (komo-style text buttons).
         "drag" => unsafe {
             let hwnd = *HWND_MAIN.lock().unwrap() as HWND;
@@ -2857,11 +3177,11 @@ fn handle_js_command(cmd: &str) {
 }
 
 fn handle_status(st: &Status) {
-    let payload = format!(
-        "STATUS|{}|{}|{}|{}|{}|{}",
-        st.lan, st.wsl, st.dns, st.nrpt, if st.portproxy_ok { "1" } else { "0" }, st.dmc
-    );
-    post_to_js(&payload);
+    let mut ui = UI_STATE.lock().unwrap();
+    ui.status = st.clone();
+    ui.checked = format!("checked {}", local_hms());
+    drop(ui);
+    ui_invalidate();
 }
 
 fn drain_channel() {
@@ -2876,21 +3196,19 @@ fn drain_channel() {
     }
     for m in msgs {
         match m {
-            Msg::Log(line) => post_to_js(&format!("LOG|{line}")),
+            Msg::Log(line) => ui_append_log(line),
             Msg::Done(code) => {
                 BUSY.store(false, Ordering::SeqCst);
                 *BUSY_SINCE.lock().unwrap() = None;
-                *CHILD_PID.lock().unwrap() = None;
-                post_to_js("BUSY|0");
+                set_ui_busy(false);
                 let word = if code == 0 { "OK" } else { "FAIL" };
-                post_to_js(&format!("LOG|=== Done ({word}, exit {code}) ==="));
+                ui_append_log(format!("=== Done ({word}, exit {code}) ==="));
                 refresh_status();
             }
             Msg::Status(st) => handle_status(&st),
         }
     }
 }
-
 static RX: Mutex<Option<Receiver<Msg>>> = Mutex::new(None);
 static LAST_REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -2899,6 +3217,9 @@ const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 const WM_CLOSE: u32 = 0x0010;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const WM_SETICON: u32 = 0x0080;
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
 const HTCAPTION: usize = 2;
 const SW_MINIMIZE: i32 = 6;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -2908,18 +3229,94 @@ const CS_DROPSHADOW: u32 = 0x0002_0000;
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
         WM_CREATE => unsafe {
+            let dpi = GetDpiForWindow(hwnd);
+            if dpi > 0 {
+                UI_STATE.lock().unwrap().scale = ((dpi * 100) / 96) as i32;
+            }
             SetTimer(hwnd, TIMER_ID, 200, std::ptr::null_mut());
             0
         },
-        WM_SIZE => {
-            let ctrl = *CTRL_PTR.lock().unwrap();
-            if ctrl != 0 {
-                set_bounds(ctrl as *mut c_void);
+        WM_DPICHANGED => unsafe {
+            let dpi = (wp & 0xFFFF) as u32;
+            if dpi > 0 {
+                UI_STATE.lock().unwrap().scale = ((dpi * 100) / 96) as i32;
+            }
+            let r = &*(lp as *const RECT);
+            // SWP_NOZORDER | SWP_NOACTIVATE: take the suggested rect as-is.
+            SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0004 | 0x0020);
+            0
+        },
+        WM_PAINT => {
+            paint_window(hwnd);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            match hit_test(x, y) {
+                Some(6) => {
+                    handle_command("win-min");
+                    0
+                }
+                Some(7) => {
+                    handle_command("win-close");
+                    0
+                }
+                Some(i) => {
+                    let busy = UI_STATE.lock().unwrap().busy;
+                    if !busy {
+                        UI_STATE.lock().unwrap().pressed = Some(i);
+                        ui_invalidate();
+                    }
+                    0
+                }
+                None => unsafe {
+                    // Drag the frameless window by its empty areas.
+                    ReleaseCapture();
+                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                    0
+                },
+            }
+        }
+        WM_LBUTTONUP => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let pressed = UI_STATE.lock().unwrap().pressed.take();
+            if let Some(i) = pressed {
+                if hit_test(x, y) == Some(i) {
+                    let cmd = ACTIONS[i].1;
+                    handle_command(cmd);
+                }
+            }
+            ui_invalidate();
+            0
+        }
+        WM_MOUSEMOVE => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let hit = hit_test(x, y);
+            let mut st = UI_STATE.lock().unwrap();
+            if st.hover != hit {
+                st.hover = hit;
+                drop(st);
+                ui_invalidate();
             }
             0
         }
         WM_TIMER => {
             drain_channel();
+            // Spinner animation while an action runs.
+            let mut ticked = false;
+            {
+                let mut st = UI_STATE.lock().unwrap();
+                if st.busy {
+                    st.tick = st.tick.wrapping_add(1);
+                    ticked = true;
+                }
+            }
+            if ticked {
+                ui_invalidate();
+            }
             // Watchdog: if an action never reports back (dead external tool,
             // lost message), unlock the UI instead of staying "running" forever.
             let stuck_for = {
@@ -2934,8 +3331,8 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize
             };
             if let Some(secs) = stuck_for {
                 BUSY.store(false, Ordering::SeqCst);
-                post_to_js("LOG|[WARN] previous action gave no result after 240s; controls unlocked. Check the lines above.");
-                post_to_js("BUSY|0");
+                ui_append_log("[WARN] previous action gave no result after 240s; controls unlocked. Check the lines above.".to_string());
+                set_ui_busy(false);
                 dbglog(&format!("busy watchdog fired after {secs}s"));
             }
             let do_refresh = {
@@ -2988,14 +3385,12 @@ fn relaunch_elevated() -> bool {
     r > 32
 }
 
-type FnCreateEnv = unsafe extern "system" fn(
-    *const u16,
-    *const u16,
-    *mut c_void,
-    *mut c_void,
-) -> HRESULT;
-
 fn main() {
+    // Per-monitor DPI aware v2 (-4): paint at real resolution instead of
+    // letting Windows upscale a 96-DPI bitmap (blurry on scaled displays).
+    unsafe {
+        SetProcessDpiAwarenessContext(-4isize as *mut c_void);
+    }
     std::panic::set_hook(Box::new(|info| {
         dbglog(&format!("PANIC: {info}"));
     }));
@@ -3028,10 +3423,6 @@ fn main() {
     if !no_elevate && !is_admin() && relaunch_elevated() {
         return;
     }
-    unsafe {
-        let hr_co = CoInitializeEx(std::ptr::null_mut(), 2); // COINIT_APARTMENTTHREADED
-        dbglog(&format!("CoInitializeEx hr={hr_co:#x}"));
-    }
     let (tx, rx) = channel::<Msg>();
     *TX.lock().unwrap() = Some(tx);
     *RX.lock().unwrap() = Some(rx);
@@ -3039,6 +3430,24 @@ fn main() {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("DmcNetAppWin");
+        let icon = {
+            let mut handle = std::ptr::null_mut();
+            let candidates: Vec<std::path::PathBuf> = vec![
+                std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("mochi.ico"))),
+                std::env::current_dir().ok().map(|d| d.join("mochi.ico")),
+                std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("git-repos/dmc-netapp/mochi.ico")),
+            ].into_iter().flatten().collect();
+            for ico in candidates {
+                if ico.exists() {
+                    handle = LoadImageW(instance, wide(&ico.to_string_lossy()).as_ptr(), 1, 0, 0, 0x00000010);
+                    if !handle.is_null() {
+                        dbglog(&format!("icon loaded from {}", ico.display()));
+                        break;
+                    }
+                }
+            }
+            handle
+        };
         let wcx = WNDCLASSEXW {
             size: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_DROPSHADOW,
@@ -3046,21 +3455,22 @@ fn main() {
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: instance,
-            h_icon: std::ptr::null_mut(),
+            h_icon: icon,
             h_cursor: LoadCursorW(instance, 32512 as *const u16),
             hbr_background: std::ptr::null_mut(),
             lpsz_menu_name: std::ptr::null(),
             lpsz_class_name: class_name.as_ptr(),
-            h_icon_sm: std::ptr::null_mut(),
+            h_icon_sm: icon,
         };
         if RegisterClassExW(&wcx) == 0 {
             std::process::exit(1);
         }
-        let title = wide("DMC Network");
+        let title = wide("Mochi");
         // Frameless komo-style shell: WS_POPUP, taskbar presence via
         // WS_EX_APPWINDOW, centered on the primary work area.
-        let win_w = 434;
-        let win_h = 690;
+        let dpi_pct = ((GetDpiForSystem() * 100) / 96) as i32;
+        let win_w = sc(WIN_W, dpi_pct);
+        let win_h = sc(WIN_H, dpi_pct);
         let sw = GetSystemMetrics(0);
         let sh = GetSystemMetrics(1);
         let win_x = ((sw - win_w) / 2).max(0);
@@ -3085,48 +3495,13 @@ fn main() {
         // Windows 11 rounded corners on the frameless shell.
         set_round_corners(hwnd);
         *HWND_MAIN.lock().unwrap() = hwnd as usize;
+        // Set window icons as fallback (in case class icon didn't take).
+        if !icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon as isize);
+        }
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
-
-        // Load WebView2Loader.dll beside the exe, resolve the factory.
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_default();
-        let loader_path = exe_dir.join("WebView2Loader.dll");
-        let loader_w = wide(&loader_path.to_string_lossy());
-        let loader = LoadLibraryW(loader_w.as_ptr());
-        if loader.is_null() {
-            dbglog("loader load FAILED");
-            let t = wide("WebView2Loader.dll not found next to the exe. Copy it beside dmc-netapp.exe.");
-            let c = wide("DMC Network Scripts");
-            MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), 0x10);
-            std::process::exit(1);
-        }
-        let proc_name = b"CreateCoreWebView2EnvironmentWithOptions\0";
-        let proc = GetProcAddress(loader, proc_name.as_ptr());
-        if proc.is_null() {
-            let t = wide("CreateCoreWebView2EnvironmentWithOptions not found in WebView2Loader.dll.");
-            let c = wide("DMC Network Scripts");
-            MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), 0x10);
-            std::process::exit(1);
-        }
-        let create_env: FnCreateEnv = std::mem::transmute(proc);
-        let handler = leak_handler_env();
-        // Explicit standard user-data folder (like other WebView2 apps):
-        // %LOCALAPPDATA%\dmc-netapp — default (<exe>.WebView2 beside exe in
-        // the repo dir) correlated with the browser child exiting ~1s after
-        // spawn (white screen). A/B test 2026-12-11.
-        let udf_dir = std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("dmc-netapp");
-        let _ = std::fs::create_dir_all(&udf_dir);
-        let udf_w = wide(&udf_dir.to_string_lossy());
-        dbglog(&format!("userDataFolder={}", udf_dir.display()));
-        let fhr = create_env(std::ptr::null(), udf_w.as_ptr(), std::ptr::null_mut(), handler);
-        dbglog(&format!("CreateEnvironment returned hr={fhr:#x}"));
-
         let mut msg = MSG {
             hwnd: std::ptr::null_mut(),
             message: 0,
@@ -3147,5 +3522,3 @@ fn main() {
         }
     }
 }
-
-const HTML: &str = include_str!("../ui.html");
